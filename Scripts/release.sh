@@ -131,7 +131,7 @@ if [[ $mode == local ]]; then
     if [[ -z $input ]]; then input=$(next_patch_version); fi
 fi
 version=${input#v}
-[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "Specify VERSION=X.Y.Z (for example VERSION=0.5.1)."
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "Specify VERSION=X.Y.Z (for example VERSION=0.1.1)."
 tag="v$version"
 out="$PWD/.build/distribution/$tag"
 archive="ImagePreview-$version-arm64.zip"
