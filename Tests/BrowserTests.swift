@@ -232,6 +232,29 @@ struct BrowserTests {
         expect(sorting.selected.map(\.lastPathComponent) == ["A copy.jpg"] && sorting.active?.lastPathComponent == "A copy.jpg",
                "a duplicate is selected, also when its path is spelled another way")
 
+        let watched = fixture.appendingPathComponent("Watched", isDirectory: true)
+        try files.createDirectory(at: watched, withIntermediateDirectories: false)
+        try Data().write(to: watched.appendingPathComponent("One.jpg"))
+        let watching = Browser(defaults: leavingDefaults, samples: nil, watchesFolder: true)
+        watching.open(watched)
+        try await waitForListing(watching)
+        expect(watching.photos.count == 1, "the watched folder lists its photo")
+        try await Task.sleep(for: .milliseconds(300))
+        try Data().write(to: watched.appendingPathComponent("Two.jpg"))
+        try await waitFor { watching.photos.count == 2 }
+        watching.select(watching.photos[1])
+        try files.removeItem(at: watched.appendingPathComponent("One.jpg"))
+        try await waitFor { watching.photos.count == 1 }
+        expect(watching.selected.map(\.lastPathComponent) == ["Two.jpg"], "a change made outside keeps the selection")
+        let revision = watching.photoRevision
+        try Data([1, 2, 3]).write(to: watched.appendingPathComponent("Two.jpg"), options: [])
+        try await waitFor { watching.photoRevision > revision }
+        try files.createDirectory(at: watched.appendingPathComponent("Deeper"), withIntermediateDirectories: false)
+        try await Task.sleep(for: .milliseconds(600))
+        try Data().write(to: watched.appendingPathComponent("Deeper/Nested.jpg"))
+        try await Task.sleep(for: .milliseconds(600))
+        expect(watching.photos.count == 1, "files in a subfolder do not enter the grid")
+
         print("Browser tests passed")
     }
 

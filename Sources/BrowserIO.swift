@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import Darwin
 import ImageIO
 import UniformTypeIdentifiers
@@ -223,6 +224,88 @@ final class FolderListings: @unchecked Sendable {
                 entries.removeFirst()
             }
         }
+    }
+}
+
+/// What changed directly inside a watched folder since the last report.
+struct FolderChange: Sendable {
+    /// A file or folder appeared, went away or was renamed, so the listing is out of date.
+    var listing = false
+    /// The names of files whose contents were written.
+    var modified: Set<String> = []
+    /// The names of files whose extended attributes were written.
+    var attributes: Set<String> = []
+}
+
+/// Watches one folder and reports changes to the items directly in it. Changes deeper down are ignored.
+final class FolderWatcher {
+    private final class Target {
+        let path: String
+        let report: @Sendable (FolderChange) -> Void
+
+        init(path: String, report: @escaping @Sendable (FolderChange) -> Void) {
+            self.path = path
+            self.report = report
+        }
+    }
+
+    private let stream: FSEventStreamRef
+    private let queue = DispatchQueue(label: "Image Preview folder watcher", qos: .utility)
+    private let target: Target
+
+    /// Returns nil when the folder cannot be watched. The grid then updates on Refresh, as it did before.
+    init?(_ folder: URL, report: @escaping @Sendable (FolderChange) -> Void) {
+        // Events name real paths, so the folder is compared by its real path too. Foundation's own
+        // resolution shortens /private/tmp to /tmp, which no event path starts with.
+        guard let resolved = realpath(folder.path, nil) else { return nil }
+        let path = String(cString: resolved)
+        free(resolved)
+        let target = Target(path: path, report: report)
+        var context = FSEventStreamContext(
+            version: 0, info: Unmanaged.passUnretained(target).toOpaque(), retain: nil, release: nil, copyDescription: nil
+        )
+        let flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes
+            | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagNoDefer
+        guard let stream = FSEventStreamCreate(
+            nil, { _, info, count, paths, flags, _ in
+                guard let info, let paths = unsafeBitCast(paths, to: NSArray.self) as? [String] else { return }
+                let target = Unmanaged<Target>.fromOpaque(info).takeUnretainedValue()
+                var change = FolderChange()
+                for index in 0..<min(count, paths.count) {
+                    let flag = Int(flags[index])
+                    let path = paths[index] as NSString
+                    // The folder itself moved or went away, or events were dropped: read everything again.
+                    if flag & (kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMustScanSubDirs) != 0 || path as String == target.path {
+                        change.listing = true
+                        continue
+                    }
+                    guard path.deletingLastPathComponent == target.path else { continue }
+                    let name = path.lastPathComponent
+                    if flag & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed) != 0 {
+                        change.listing = true
+                    }
+                    if flag & kFSEventStreamEventFlagItemModified != 0 { change.modified.insert(name) }
+                    if flag & kFSEventStreamEventFlagItemXattrMod != 0 { change.attributes.insert(name) }
+                }
+                if change.listing || !change.modified.isEmpty || !change.attributes.isEmpty { target.report(change) }
+            }, &context, [path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, UInt32(flags)
+        ) else { return nil }
+        self.stream = stream
+        self.target = target
+        FSEventStreamSetDispatchQueue(stream, queue)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return nil
+        }
+    }
+
+    deinit {
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        // A report that is already running on the queue still reads the target.
+        queue.async { [target] in _ = target }
     }
 }
 

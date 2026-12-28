@@ -70,6 +70,18 @@ final class Browser {
     @ObservationIgnored private let disk = URL(fileURLWithPath: "/", isDirectory: true)
     @ObservationIgnored private let samples: URL?
     @ObservationIgnored private let moveToTrash: @Sendable (URL) throws -> Void
+    @ObservationIgnored private let watchesFolder: Bool
+    @ObservationIgnored private var watcher: FolderWatcher?
+    @ObservationIgnored private var watchedFolder: URL?
+    /// The name of the photo to select once the grid lists it, set by a command that creates or removes files.
+    @ObservationIgnored private var pendingSelection: String?
+
+    #if IMAGE_PREVIEW_TESTING
+    /// Tests change fixture files between their steps, so they turn watching on where they test it.
+    nonisolated static let watchesFoldersByDefault = false
+    #else
+    nonisolated static let watchesFoldersByDefault = true
+    #endif
     @ObservationIgnored private static let stateKey = "BrowserWindowState"
     @ObservationIgnored private static let favoritesKey = "FavoriteFolders"
 
@@ -115,9 +127,11 @@ final class Browser {
         defaults: UserDefaults = .standard,
         samples: URL? = Bundle.main.resourceURL?.appendingPathComponent("Samples", isDirectory: true),
         organization: PhotoOrganization? = nil,
-        moveToTrash: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+        moveToTrash: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) },
+        watchesFolder: Bool = Browser.watchesFoldersByDefault
     ) {
         self.moveToTrash = moveToTrash
+        self.watchesFolder = watchesFolder
         let testMode = defaults.bool(forKey: "ImagePreviewTestMode")
         let defaults = testMode ? nil : defaults
         self.defaults = defaults
@@ -372,6 +386,9 @@ final class Browser {
         guard let folder,
               organizationPath(folder.resolvingSymlinksInPath()) == organizationPath(destination.resolvingSymlinksInPath()) else { return }
 
+        // The watcher may read the folder before this request does, so the photo to select waits
+        // for whichever read lists it first.
+        if let selecting { pendingSelection = selecting }
         exportRefresh?.cancel()
         let includeHidden = showHidden
         let currentRequest = folderRequest
@@ -385,16 +402,45 @@ final class Browser {
             self.children[folder] = contents.folders
             self.allPhotos = self.ascending ? contents.photos : contents.photos.reversed()
             let matching = self.filteredPhotos
-            guard matching != self.photos else { return }
-            self.lastGridClick = nil
-            self.replacePhotos(matching)
-            if let target = selecting.flatMap({ name in matching.first { $0.lastPathComponent == name } }) {
+            let target = self.pendingSelection.flatMap { name in matching.first { $0.lastPathComponent == name } }
+            let changed = matching != self.photos
+            if changed {
+                self.lastGridClick = nil
+                self.replacePhotos(matching)
+                if target == nil { self.restoreSelection(selection) }
+            }
+            if let target {
+                self.pendingSelection = nil
                 self.select(target)
                 self.scrollTarget = target
-            } else {
-                self.restoreSelection(selection)
+            } else if selecting != nil, self.pendingSelection == selecting {
+                // The command's own read did not find its photo, so it is not coming.
+                self.pendingSelection = nil
             }
-            self.saveState()
+            if changed || target != nil { self.saveState() }
+        }
+    }
+
+    /// Follows the files of the folder the grid shows, so a change made in another app appears without Refresh.
+    private func watch(_ folder: URL?) {
+        guard watchesFolder, folder != watchedFolder else { return }
+        watchedFolder = folder
+        watcher = folder.flatMap { folder in
+            FolderWatcher(folder) { [weak self] change in
+                Task { @MainActor [weak self] in self?.folderChanged(change, in: folder) }
+            }
+        }
+    }
+
+    private func folderChanged(_ change: FolderChange, in directory: URL) {
+        guard loadedFolder == directory, folder == directory else { return }
+        if change.listing {
+            // A folder that went away is read through the normal path, which reports it as unavailable.
+            if FileManager.default.fileExists(atPath: directory.path) { didChangeFiles(in: directory) } else { refresh() }
+        }
+        // A photo written in place keeps its row in the grid and is drawn again from the new file.
+        if !change.modified.isEmpty, photos.contains(where: { change.modified.contains($0.lastPathComponent) }) {
+            photoRevision += 1
         }
     }
 
@@ -421,6 +467,7 @@ final class Browser {
         revealedChildren.removeAll()
         folder = url
         loadedFolder = nil
+        pendingSelection = nil
         loading = true
         folderError = nil
         allPhotos = []
@@ -501,6 +548,7 @@ final class Browser {
         children[url] = contents.folders
         revealInTree(url)
         loadedFolder = url
+        watch(url)
         allPhotos = ascending ? contents.photos : contents.photos.reversed()
         let reveal = openedPhotoReveal?.selection
         openedPhotoReveal = nil
@@ -692,6 +740,7 @@ final class Browser {
         var viewer = session
         if isRename, viewer?.isExternal == false { viewer?.relocate(oldPhoto, to: newPhoto) }
         loadedFolder = nil
+        pendingSelection = nil
         open(folder, record: false, force: true)
         session = viewer
     }

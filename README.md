@@ -47,7 +47,7 @@ A tag pushed without `make release` is built by the [release workflow](.github/w
 - Use **Locations** for hidden files and samples. Hidden entries are skipped by default. The tree skips symbolic links and package contents. macOS controls access to protected folders.
 - Drag the two dividers to resize the sidebar and preview. Double-click either divider to reset it. The bar under the grid shows the folder path, the photo count and the slider for thumbnail size. The size is kept between launches.
 - Closing the last window quits Image Preview.
-- Image Preview reopens the folder it was closed in. Back and Forward restore folder context. Use **Refresh** (⌘R) after changing files in another program. In particular, changing visibility flags or replacing a photo outside Image Preview may leave an older view until refreshed.
+- Image Preview reopens the folder it was closed in. Back and Forward restore folder context. The grid follows the open folder: photos added, removed, renamed or rewritten in another program appear on their own. **Refresh** (⌘R) reads the folder again, which a volume that sends no change notices may need.
 
 ## View
 
