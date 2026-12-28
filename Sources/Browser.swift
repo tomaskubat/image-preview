@@ -268,7 +268,14 @@ final class Browser {
             }.filter { $0 != self.samples } + [self.samples].compactMap { $0 }
             // The first scan only learns which volumes exist. Treating them as changed would reload a folder that just opened.
             let appeared = self.volumesKnown ? previous.symmetricDifference(self.volumeNames.keys) : []
-            if !self.volumesKnown, self.folderError != nil { self.refresh() }
+            if !self.volumesKnown, self.folderError != nil {
+                self.refresh()
+            } else if !self.volumesKnown, let folder = self.folder {
+                // That folder was revealed while only the startup disk was a root.
+                // On another volume its place in the tree now starts at the volume.
+                self.reveal(folder)
+                if self.loadedFolder == folder { self.revealInTree(folder) }
+            }
             self.volumesKnown = true
             let changedVolumes = appeared.union(self.pendingVolumeChanges)
             self.pendingVolumeChanges.removeAll()
@@ -427,10 +434,15 @@ final class Browser {
         }
     }
 
-    private func show(_ contents: FolderContents, in url: URL) {
-        children[url] = contents.folders
+    /// Keeps the folders on the way from a root to this folder in the tree, also those a listing would hide.
+    private func revealInTree(_ url: URL) {
         let path = path(to: url)
         revealedChildren = Dictionary(uniqueKeysWithValues: zip(path, path.dropFirst()))
+    }
+
+    private func show(_ contents: FolderContents, in url: URL) {
+        children[url] = contents.folders
+        revealInTree(url)
         loadedFolder = url
         allPhotos = ascending ? contents.photos : contents.photos.reversed()
         let reveal = openedPhotoReveal?.selection

@@ -149,13 +149,11 @@ struct BrowserWindow: View {
     @State private var confirmingLocation: (prompt: PhotoFilePrompt, name: String)?
     @State private var locationBusy = false
     @State private var loadingSlowly = false
-    @State private var actions = WindowActions()
     @State private var settledStatus = SettledStatus()
 
     // This body reads no selection, rating or scroll request. The views that show them observe the browser themselves,
     // so moving through photos redraws those views and leaves the tree, the toolbar and the grid layout alone.
     var body: some View {
-        let _ = connectActions()
         GeometryReader { geometry in
             let sidebarLimit = max(174, min(440, geometry.size.width - 360))
             let sidebar = clamped(sidebarWidth, from: 174, through: sidebarLimit)
@@ -411,13 +409,17 @@ struct BrowserWindow: View {
         return browser.path(to: folder)
     }
 
-    private func connectActions() {
-        actions.focusGrid = { keyboardFocus = true }
-        actions.edit = { editPhoto($0) }
-        actions.showInfo = { showPhotoInfo($0) }
-        actions.setRating = { setRating($0, for: $1) }
-        actions.changeLocation = { requestLocationChange(for: $0, isMove: $1) }
-        actions.contextMenu = { photoContextMenu($0) }
+    /// What the child views ask the window to do. Built on demand and never kept in the window's state:
+    /// the closures hold that state, so storing them there would keep the window's browser alive after the window closes.
+    private var actions: WindowActions {
+        WindowActions(
+            focusGrid: { keyboardFocus = true },
+            edit: { editPhoto($0) },
+            showInfo: { showPhotoInfo($0) },
+            setRating: { setRating($0, for: $1) },
+            changeLocation: { requestLocationChange(for: $0, isMove: $1) },
+            contextMenu: { photoContextMenu($0) }
+        )
     }
 
     private func viewerOrganizationControls(_ photo: URL) -> some View {
@@ -586,16 +588,15 @@ struct BrowserWindow: View {
     }
 }
 
-/// What the window's child views ask the window to do. The reference stays the same across window updates,
-/// so handing it to a child never makes that child redraw.
-@MainActor
-private final class WindowActions {
-    var focusGrid: () -> Void = {}
-    var edit: (URL?) -> Void = { _ in }
-    var showInfo: (URL) -> Void = { _ in }
-    var setRating: (PhotoRating, URL) -> Void = { _, _ in }
-    var changeLocation: (_ photo: URL, _ isMove: Bool) -> Void = { _, _ in }
-    var contextMenu: (URL) -> NSMenu = { _ in NSMenu() }
+/// What the window's child views ask the window to do. The closures reach the window through its state and
+/// its browser, which stay the same for the life of the window, so any copy of them does the same thing.
+private struct WindowActions {
+    let focusGrid: () -> Void
+    let edit: (URL?) -> Void
+    let showInfo: (URL) -> Void
+    let setRating: (PhotoRating, URL) -> Void
+    let changeLocation: (_ photo: URL, _ isMove: Bool) -> Void
+    let contextMenu: (URL) -> NSMenu
 }
 
 /// The thumbnail rows last requested ahead of scrolling. A reference, so updating it does not redraw the window.
@@ -684,9 +685,10 @@ private struct PhotoGridCells: View, Equatable {
     let pixels: Int
     let actions: WindowActions
 
+    // The actions are left out: every copy of them does the same thing, see WindowActions.
     nonisolated static func == (old: PhotoGridCells, new: PhotoGridCells) -> Bool {
         old.browser === new.browser && old.columnCount == new.columnCount && old.cellHeight == new.cellHeight
-            && old.pixels == new.pixels && old.actions === new.actions
+            && old.pixels == new.pixels
     }
 
     var body: some View {
@@ -711,9 +713,9 @@ private struct PhotoThumbnail: View, Equatable {
     let pixels: Int
     let actions: WindowActions
 
+    // The actions are left out: every copy of them does the same thing, see WindowActions.
     nonisolated static func == (old: PhotoThumbnail, new: PhotoThumbnail) -> Bool {
         old.browser === new.browser && old.url == new.url && old.cellHeight == new.cellHeight && old.pixels == new.pixels
-            && old.actions === new.actions
     }
 
     var body: some View {
