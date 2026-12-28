@@ -191,7 +191,7 @@ struct BrowserWindow: View {
                 } else {
                     HStack(spacing: 0) {
                         VStack(spacing: 0) {
-                            FolderTree(browser: browser) { browse($0) }
+                            FolderTree(browser: browser, open: { browse($0) }, movePhoto: { requestMove(of: $0, to: $1) })
                                 .frame(maxHeight: .infinity)
                             PaneDivider(vertical: false, size: preview, resetSize: Self.defaultPreview) {
                                 previewHeight = clamped($0, from: 168, through: previewLimit)
@@ -215,10 +215,9 @@ struct BrowserWindow: View {
                                 columnCount: columnCount, cellHeight: cellHeight, visibleRows: visibleRows,
                                 thumbnailPixels: thumbnailPixels
                             )
-                            pathBar
                             GridStatusBar(
                                 browser: browser, loadingSlowly: loadingSlowly, settled: settledStatus,
-                                thumbnailWidth: $thumbnailWidth
+                                thumbnailWidth: $thumbnailWidth, open: { browse($0) }
                             )
                         }
                     }
@@ -258,6 +257,13 @@ struct BrowserWindow: View {
                 }
             case let .edit(photo):
                 PhotoEditor(url: photo) { pendingExport = $0 }
+            case let .resize(photo):
+                let rating = browser.rating(of: photo)
+                PhotoResizeSheet(photo: photo, onExport: { pendingExport = $0 }) { replaced in
+                    Task { await browser.didReplace(replaced, rating: rating) }
+                }
+            case let .export(photo):
+                PhotoExportSheet(photo: photo) { pendingExport = $0 }
             }
         }
         .alert(photoNotice?.title ?? "Photo Action Failed", isPresented: Binding(
@@ -378,41 +384,6 @@ struct BrowserWindow: View {
         .background(Color(nsColor: .textBackgroundColor))
     }
 
-    private var pathBar: some View {
-        VStack(spacing: 0) {
-            Divider()
-            ScrollView(.horizontal) {
-                HStack(spacing: 5) {
-                    ForEach(path, id: \.self) { component in
-                        if component != path.first {
-                            Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary)
-                        }
-                        Button {
-                            browse(component)
-                        } label: {
-                            Label(browser.folderName(component), systemImage: "folder")
-                                .labelStyle(.titleAndIcon)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(component == browser.folder ? .primary : .secondary)
-                        .accessibilityLabel("Open \(browser.folderName(component))")
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 25)
-            }
-            .scrollIndicators(.hidden)
-            .font(.caption)
-        }
-        .background(.bar)
-        .accessibilityLabel("Folder Path")
-    }
-
-    private var path: [URL] {
-        guard let folder = browser.folder else { return [] }
-        return browser.path(to: folder)
-    }
-
     /// What the child views ask the window to do. Built on demand and never kept in the window's state:
     /// the closures hold that state, so storing them there would keep the window's browser alive after the window closes.
     private var actions: WindowActions {
@@ -462,6 +433,23 @@ struct BrowserWindow: View {
         photoSheet = .edit(photo)
     }
 
+    /// Copies the photo next to itself, with its rating. The grid shows the copy and keeps the selection.
+    private func duplicatePhoto(_ photo: URL) {
+        guard canEditPhoto(photo) else { return }
+        let rating = browser.rating(of: photo)
+        locationBusy = true
+        Task {
+            defer { locationBusy = false }
+            do {
+                let copy = try await EditEngine.shared.duplicate(photo)
+                if rating != .unrated { try? await browser.setRating(rating, for: copy) }
+                browser.didExportCopy(copy)
+            } catch {
+                photoNotice = .failure(error.localizedDescription)
+            }
+        }
+    }
+
     private func showPhotoInfo(_ photo: URL) {
         guard canPresentPhotoSheet else { return }
         photoSheet = .info(photo)
@@ -479,27 +467,35 @@ struct BrowserWindow: View {
     }
 
     private func requestLocationChange(for photo: URL, isMove: Bool) {
+        prepareLocationChange(for: photo) { selection in
+            guard isMove else { return .rename(selection) }
+            let panel = NSOpenPanel()
+            panel.title = "Move Photo To Folder"
+            panel.prompt = "Choose Folder"
+            panel.directoryURL = photo.deletingLastPathComponent()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = false
+            panel.allowsMultipleSelection = false
+            guard panel.runModal() == .OK, let destination = panel.url else { return nil }
+            return .move(selection, to: destination)
+        }
+    }
+
+    /// A photo dropped on a folder in the sidebar. It asks for the same confirmation as Move To.
+    private func requestMove(of photo: URL, to destination: URL) {
+        prepareLocationChange(for: photo) { .move($0, to: destination) }
+    }
+
+    private func prepareLocationChange(for photo: URL, prompt: @escaping (PhotoFileSelection) -> PhotoFilePrompt?) {
         guard canChangeLocation(of: photo) else { return }
         locationBusy = true
         Task {
             defer { locationBusy = false }
             do {
                 let selection = try await browser.prepareLocationChange(for: photo)
-                guard browser.canChangeLocation(of: photo) else { return }
-                if isMove {
-                    let panel = NSOpenPanel()
-                    panel.title = "Move Photo To Folder"
-                    panel.prompt = "Choose Folder"
-                    panel.directoryURL = photo.deletingLastPathComponent()
-                    panel.canChooseDirectories = true
-                    panel.canChooseFiles = false
-                    panel.canCreateDirectories = false
-                    panel.allowsMultipleSelection = false
-                    guard panel.runModal() == .OK, let destination = panel.url else { return }
-                    photoSheet = .location(.move(selection, to: destination))
-                } else {
-                    photoSheet = .location(.rename(selection))
-                }
+                guard browser.canChangeLocation(of: photo), let prompt = prompt(selection) else { return }
+                photoSheet = .location(prompt)
             } catch {
                 photoNotice = .failure(error.localizedDescription)
             }
@@ -535,6 +531,16 @@ struct BrowserWindow: View {
         let edit = PhotoContextMenuItem("Edit Photo") { editPhoto(photo) }
         edit.isEnabled = canEditPhoto(photo)
         menu.addItem(edit)
+        let resize = PhotoContextMenuItem("Resize…") { if canEditPhoto(photo) { photoSheet = .resize(photo) } }
+        let export = PhotoContextMenuItem("Export…") { if canEditPhoto(photo) { photoSheet = .export(photo) } }
+        let duplicate = PhotoContextMenuItem("Duplicate") { duplicatePhoto(photo) }
+        resize.isEnabled = edit.isEnabled
+        export.isEnabled = edit.isEnabled
+        // A sample lives inside the app, where no file is written.
+        duplicate.isEnabled = edit.isEnabled && !EditExportLocation.current.isProtectedDirectory(photo.deletingLastPathComponent())
+        menu.addItem(resize)
+        menu.addItem(export)
+        menu.addItem(duplicate)
         let info = PhotoContextMenuItem("Photo Info") { showPhotoInfo(photo) }
         info.isEnabled = canPresentPhotoSheet
         menu.addItem(info)
@@ -753,10 +759,12 @@ private struct PhotoThumbnail: View, Equatable {
         .frame(maxWidth: .infinity)
         .background(selected ? Color.accentColor.opacity(0.16) : .clear, in: .rect(cornerRadius: 7))
         .overlay {
-            ThumbnailClickArea(mouseDown: { event in
+            ThumbnailClickArea(photo: url, imageHeight: cellHeight - 37, mouseDown: { event in
                 browser.clickPhoto(url, count: event.clickCount, modifiers: event.modifierFlags)
                 if browser.session == nil { actions.focusGrid() }
-            }, contextMenu: { actions.contextMenu(url) })
+            }, contextMenu: { actions.contextMenu(url) }, dragImage: {
+                PhotoImages.shared.cachedThumbnail(url, maxPixels: pixels)
+            }, dragChanged: { browser.draggedPhoto = $0 })
             .accessibilityHidden(true)
         }
         .accessibilityElement(children: .ignore)
@@ -778,17 +786,32 @@ private struct SidebarPreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
-                Text("Preview").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
+                Text(browser.active == nil ? "Preview" : "Preview:")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 if let url = browser.active {
-                    PhotoActionButtons(browser: browser, photo: url, canPresent: canPresent, actions: actions)
+                    Text(url.lastPathComponent)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(url.lastPathComponent)
+                }
+                Spacer(minLength: 0)
+                if let url = browser.active {
+                    PhotoActionsMenu(browser: browser, photo: url, canPresent: canPresent, actions: actions)
+                        .menuIndicator(.hidden)
+                        .photoActionStyle()
                 }
             }
             if let url = browser.active {
+                HStack(spacing: 5) {
+                    PhotoSummaryText(photo: url, revision: browser.photoRevision)
+                    Spacer(minLength: 0)
+                    PhotoInfoButton(photo: url, canPresent: canPresent, actions: actions)
+                        .photoActionStyle()
+                }
                 PhotoView(url: url, maxPixels: 960, showsErrorMessage: true, revision: browser.photoRevision)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipShape(.rect(cornerRadius: 4))
-                Text(url.lastPathComponent).lineLimit(1).font(.callout.weight(.medium))
                 PhotoRatingControl(browser: browser, photo: url, actions: actions)
             } else if browser.loading, !loadingSlowly {
                 Color.clear
@@ -814,7 +837,52 @@ private struct PhotoRatingControl: View {
     }
 }
 
-private struct PhotoActionButtons: View {
+/// The format and the size of a photo on one line. It reads them itself, so a new selection redraws this line only.
+private struct PhotoSummaryText: View {
+    let photo: URL
+    let revision: Int
+
+    @State private var summary: (request: Request, text: String)?
+
+    var body: some View {
+        let request = Request(photo: photo, revision: revision)
+        // The line of the previous photo stays for the moment the read takes, so the text does not blink
+        // on every arrow key.
+        Text(summary?.text ?? " ")
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .accessibilityLabel(summary?.request == request ? summary?.text ?? "" : "")
+            .task(id: request) {
+                let metadata = await PhotoMetadata.read(photo)
+                guard !Task.isCancelled else { return }
+                summary = (request, metadata?.summary ?? "")
+            }
+    }
+
+    private struct Request: Equatable {
+        let photo: URL
+        let revision: Int
+    }
+}
+
+private struct PhotoInfoButton: View {
+    let photo: URL
+    let canPresent: Bool
+    let actions: WindowActions
+
+    var body: some View {
+        Button { actions.showInfo(photo) } label: {
+            Label("Photo Info", systemImage: "info.circle")
+        }
+        .disabled(!canPresent)
+        .help("Photo Info")
+        .accessibilityLabel("Photo Info")
+    }
+}
+
+private struct PhotoActionsMenu: View {
     let browser: Browser
     let photo: URL
     let canPresent: Bool
@@ -822,29 +890,41 @@ private struct PhotoActionButtons: View {
 
     var body: some View {
         let canChangeLocation = canPresent && browser.canChangeLocation(of: photo)
-        HStack(spacing: 6) {
-            Button { actions.showInfo(photo) } label: {
-                Label("Photo Info", systemImage: "info.circle")
-            }
-            .disabled(!canPresent)
-            .help("Photo Info")
-            .accessibilityLabel("Photo Info")
-
-            Menu {
-                Button("Rename…") { actions.changeLocation(photo, false) }
-                    .disabled(!canChangeLocation)
-                Button("Move To…") { actions.changeLocation(photo, true) }
-                    .disabled(!canChangeLocation)
-            } label: {
-                Label("Photo Actions", systemImage: "ellipsis.circle")
-            }
-            .help("Photo Actions")
-            .accessibilityLabel("Photo Actions")
+        Menu {
+            Button("Rename…") { actions.changeLocation(photo, false) }
+                .disabled(!canChangeLocation)
+            Button("Move To…") { actions.changeLocation(photo, true) }
+                .disabled(!canChangeLocation)
+        } label: {
+            Label("Photo Actions", systemImage: "ellipsis.circle")
         }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .controlSize(.small)
-        .fixedSize()
+        .help("Photo Actions")
+        .accessibilityLabel("Photo Actions")
+    }
+}
+
+private struct PhotoActionButtons: View {
+    let browser: Browser
+    let photo: URL
+    let canPresent: Bool
+    let actions: WindowActions
+
+    var body: some View {
+        HStack(spacing: 6) {
+            PhotoInfoButton(photo: photo, canPresent: canPresent, actions: actions)
+            PhotoActionsMenu(browser: browser, photo: photo, canPresent: canPresent, actions: actions)
+        }
+        .photoActionStyle()
+    }
+}
+
+private extension View {
+    /// The small borderless icon style of the photo action controls.
+    func photoActionStyle() -> some View {
+        labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .fixedSize()
     }
 }
 
@@ -899,20 +979,33 @@ private final class SettledStatus {
     var text = ""
 }
 
+/// The one bar under the grid: the path of the folder on the left, the photo count and the thumbnail size on the right.
 private struct GridStatusBar: View {
     let browser: Browser
     let loadingSlowly: Bool
     let settled: SettledStatus
     @Binding var thumbnailWidth: Double
+    let open: (URL) -> Void
 
     var body: some View {
+        let path = browser.folder.map(browser.path(to:)) ?? []
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 10) {
-                Spacer()
+                // A path that fits starts at the left edge. A longer one scrolls and opens at its end,
+                // so the open folder is in view.
+                ViewThatFits(in: .horizontal) {
+                    pathRow(path)
+                    ScrollView(.horizontal) { pathRow(path) }
+                        .scrollIndicators(.hidden)
+                        .defaultScrollAnchor(.trailing)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Folder Path")
                 Text(browser.loading && !loadingSlowly ? settled.text : status)
                     .lineLimit(1)
-                    .frame(maxWidth: .infinity)
+                    .fixedSize()
                 Image(systemName: "photo").accessibilityHidden(true)
                 Slider(value: $thumbnailWidth, in: 105...265)
                     .frame(width: 88)
@@ -920,13 +1013,35 @@ private struct GridStatusBar: View {
             }
             .foregroundStyle(.secondary)
             .font(.caption)
-            .padding(.horizontal, 10)
+            .padding(.trailing, 10)
             .frame(height: 29)
         }
         .background(.bar)
         .onChange(of: status, initial: true) { _, status in
             if !browser.loading { settled.text = status }
         }
+    }
+
+    private func pathRow(_ path: [URL]) -> some View {
+        HStack(spacing: 5) {
+            ForEach(path, id: \.self) { component in
+                if component != path.first {
+                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(.tertiary)
+                }
+                Button {
+                    open(component)
+                } label: {
+                    Label(browser.folderName(component), systemImage: "folder")
+                        .labelStyle(.titleAndIcon)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(component == browser.folder ? .primary : .secondary)
+                .accessibilityLabel("Open \(browser.folderName(component))")
+            }
+        }
+        .padding(.leading, 10)
     }
 
     private var status: String {
@@ -990,12 +1105,16 @@ private enum PhotoSheet: Identifiable {
     case info(URL)
     case location(PhotoFilePrompt)
     case edit(URL)
+    case resize(URL)
+    case export(URL)
 
     var id: String {
         switch self {
         case let .info(url): "Info \(url.absoluteString)"
         case let .location(prompt): prompt.id
         case let .edit(url): "Edit \(url.absoluteString)"
+        case let .resize(url): "Resize \(url.absoluteString)"
+        case let .export(url): "Export \(url.absoluteString)"
         }
     }
 }
@@ -1017,27 +1136,88 @@ private final class PhotoContextMenuItem: NSMenuItem {
 }
 
 private struct ThumbnailClickArea: NSViewRepresentable {
+    let photo: URL
+    /// The height of the picture at the top of the cell, which the dragged image covers.
+    let imageHeight: CGFloat
     let mouseDown: (NSEvent) -> Void
     let contextMenu: () -> NSMenu
+    let dragImage: () -> CGImage?
+    /// Called with the photo when a drag starts and with nil when it ends.
+    let dragChanged: (URL?) -> Void
 
     func makeNSView(context: Context) -> ClickView { ClickView() }
     func updateNSView(_ view: ClickView, context: Context) {
+        view.photo = photo
+        view.imageHeight = imageHeight
         view.onMouseDown = mouseDown
         view.contextMenu = contextMenu
+        view.dragImage = dragImage
+        view.dragChanged = dragChanged
     }
 
-    final class ClickView: NSView {
+    final class ClickView: NSView, NSDraggingSource {
+        private static let inset: CGFloat = 5
+        private static let dragDistance: CGFloat = 4
+
+        var photo: URL?
+        var imageHeight: CGFloat = 0
         var onMouseDown: (NSEvent) -> Void = { _ in }
         var contextMenu: () -> NSMenu = { NSMenu() }
+        var dragImage: () -> CGImage? = { nil }
+        var dragChanged: (URL?) -> Void = { _ in }
+        private var pressed: NSEvent?
 
         override func menu(for event: NSEvent) -> NSMenu? { contextMenu() }
 
         override func mouseDown(with event: NSEvent) {
+            pressed = nil
             if event.modifierFlags.contains(.control) {
                 NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
             } else {
+                // A double-click opens the viewer, so only a single press can start a drag.
+                if event.clickCount == 1 { pressed = event }
                 onMouseDown(event)
             }
+        }
+
+        override func mouseUp(with event: NSEvent) { pressed = nil }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let pressed, let photo else { return }
+            let start = pressed.locationInWindow
+            let distance = hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y)
+            guard distance >= Self.dragDistance else { return }
+            self.pressed = nil
+
+            let image = dragImage().map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+                ?? NSWorkspace.shared.icon(forFile: photo.path)
+            let item = NSDraggingItem(pasteboardWriter: photo as NSURL)
+            item.setDraggingFrame(dragFrame(for: image.size), contents: image)
+            dragChanged(photo)
+            beginDraggingSession(with: [item], event: pressed, source: self)
+        }
+
+        /// The picture's place in the cell: fitted into the area above the file name.
+        private func dragFrame(for size: NSSize) -> NSRect {
+            let height = min(imageHeight, bounds.height - 2 * Self.inset)
+            let area = NSRect(
+                x: Self.inset, y: isFlipped ? Self.inset : bounds.height - Self.inset - height,
+                width: bounds.width - 2 * Self.inset, height: height
+            )
+            guard size.width > 0, size.height > 0, area.width > 0, area.height > 0 else { return bounds }
+            let scale = min(area.width / size.width, area.height / size.height)
+            let fitted = NSSize(width: size.width * scale, height: size.height * scale)
+            return NSRect(x: area.midX - fitted.width / 2, y: area.midY - fitted.height / 2, width: fitted.width, height: fitted.height)
+        }
+
+        // Dropping a photo in another app copies it, so the original stays and the Trash refuses it.
+        // Inside the app a folder in the sidebar takes the drop as a move, which the window confirms first.
+        func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+            context == .outsideApplication ? .copy : .move
+        }
+
+        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            dragChanged(nil)
         }
     }
 }

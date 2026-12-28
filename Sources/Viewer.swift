@@ -152,9 +152,6 @@ struct PhotoViewer<OrganizationControls: View>: View {
                     changeZoom(by: 1.25, original: originalImage, display: displayedFrame?.image)
                 }
                 .disabled(displayedFrame?.image == nil)
-                control("Toggle Full Screen", symbol: "arrow.up.left.and.arrow.down.right") {
-                    windowAccess.toggleFullScreen()
-                }
             }
         }
         .task(id: request, priority: .userInitiated) {
@@ -225,6 +222,9 @@ struct PhotoViewer<OrganizationControls: View>: View {
         case kVK_RightArrow: move(1)
         case kVK_Escape:
             if !event.isARepeat, !windowAccess.leaveFullScreen() { close() }
+        case kVK_Space:
+            // Space opens the viewer from the grid and returns to it. A held key does not flip back and forth.
+            if !event.isARepeat { close() }
         default: return false
         }
         return true
@@ -314,8 +314,6 @@ private struct ViewerCanvas: View {
 @MainActor
 private final class ViewerWindowAccess {
     weak var window: NSWindow?
-
-    func toggleFullScreen() { window?.toggleFullScreen(nil) }
 
     func leaveFullScreen() -> Bool {
         guard let window, window.styleMask.contains(.fullScreen) else { return false }

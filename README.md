@@ -43,25 +43,40 @@ A tag pushed without `make release` is built by the [release workflow](.github/w
 ## Browse
 
 - The startup disk and Users branch are expanded on first launch. Select a folder to list its photos. Expand its disclosure triangle to see the next level. The tree also shows mounted volumes. **Open Folder** (⌘O) jumps directly to a location.
+- Right-click a folder in the tree and choose **Add to Favorites** to list it above the tree. Right-click a favorite to remove it. Favorites are kept between launches.
 - Use **Locations** for hidden files and samples. Hidden entries are skipped by default. The tree skips symbolic links and package contents. macOS controls access to protected folders.
-- Drag the two dividers to resize the sidebar and preview. Double-click either divider to reset it. Use the bottom slider for thumbnail size.
+- Drag the two dividers to resize the sidebar and preview. Double-click either divider to reset it. The bar under the grid shows the folder path, the photo count and the slider for thumbnail size.
 - Image Preview reopens the folder it was closed in. Back and Forward restore folder context. Use **Refresh** (⌘R) after changing files in another program. In particular, changing visibility flags or replacing a photo outside Image Preview may leave an older view until refreshed.
 
 ## View
 
 Use Finder’s **Open With > Image Preview** to open an image in the viewer. You can also drag an image onto the app icon.
 
-Click a thumbnail for a preview. Use Command-click for individual photos or Shift-click for a range. Double-click, press Return or press Space to open the viewer. A single photo opens the sorted folder sequence. A multiple selection limits browsing to that selection.
+Image Preview reads the formats macOS can decode, including the HEIC files that Apple Photos exports.
 
-Left and Right navigate within the sequence. Use **Fit to Window**, **Actual Size**, zoom controls or a pinch gesture. Drag to pan an enlarged photo. Escape leaves full screen first, then returns to the grid. A double-click on the image also closes the viewer.
+Click a thumbnail for a preview. The preview pane shows the file name, the format and the pixel size as displayed. Use Command-click for individual photos or Shift-click for a range. Double-click, press Return or press Space to open the viewer. A single photo opens the sorted folder sequence. A multiple selection limits browsing to that selection.
+
+Left and Right navigate within the sequence. Use **Fit to Window**, **Actual Size**, zoom controls or a pinch gesture. Drag to pan an enlarged photo. Space returns to the grid, so the same key switches between the grid and the viewer. Escape leaves full screen first, then returns to the grid. A double-click on the image also closes the viewer.
+
+Drag a thumbnail into another app to hand it a copy of the photo. The original stays where it is.
 
 ## Organize
 
 Rate the current photo using the star controls or number keys 1–5. Press 0 to clear the rating. **Rating Filter** shows all photos, unrated photos or an exact star count. **Photo Info** reads image dimensions, file size, orientation and available camera settings.
 
-**Photo Actions** provides Rename and Move To for individual photos outside Samples. These operations affect real files and require confirmation. They preserve the extension and refuse to replace an existing destination. Move To is limited to the same volume. Use copies for testing.
+**Photo Actions** provides Rename and Move To for individual photos outside Samples. These operations affect real files and require confirmation. They preserve the extension and refuse to replace an existing destination. Move To is limited to the same volume. Dragging a thumbnail onto a folder in the tree or in the favorites asks for the same move. Use copies for testing.
 
 Ratings are stored in `~/Library/Application Support/Image Preview/Ratings.sqlite3`. They follow changes made through Image Preview. External file moves, replaced files and volumes mounted under a different identity can lose the association. Ratings are kept outside the original photos.
+
+## Resize, export and duplicate
+
+Right-click a thumbnail for these three commands. Duplicate is unavailable for the bundled samples.
+
+- **Resize…** offers Small (1024 px on the longer edge), Medium (2048 px) and Large (3840 px), or a custom width or height. Proportions are kept and a photo is never enlarged. Save the result as a new photo, or choose **Replace original** to overwrite the file after a confirmation. Replacing cannot be undone. The resized photo keeps its format when Image Preview can write it (JPEG, PNG, HEIC, TIFF). Otherwise it is saved as a JPEG copy.
+- **Export…** writes a copy as JPEG, PNG, HEIC or TIFF. JPEG and HEIC take a quality setting. Camera, date and location data are included unless you turn the option off. JPEG turns transparent areas white.
+- **Duplicate** copies the photo next to itself as `Name copy`, with its rating.
+
+Resize and Export keep the color space of the photo and apply its orientation to the pixels. A new file never replaces an existing one.
 
 ## Edit a copy
 

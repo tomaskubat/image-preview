@@ -60,7 +60,27 @@ struct BrowserTests {
         expect(browser.gridRestore == GridLocation(first: originals[2], offset: 8), "back restores the first visible file and offset")
         browser.saveState()
 
+        browser.addFavorite(second)
+        browser.addFavorite(first)
+        browser.addFavorite(URL(fileURLWithPath: second.path))
+        expect(browser.favorites == [folderURL(second), folderURL(first)] && browser.isFavorite(first),
+               "favorites keep the order they were added in, once each")
+        browser.removeFavorite(second)
+        expect(browser.favorites == [folderURL(first)] && !browser.isFavorite(second), "a favorite can be removed")
+
+        expect(!browser.canMoveDraggedPhoto(to: second), "a folder takes no drop while no photo is dragged from the grid")
+        browser.select(originals[1])
+        browser.draggedPhoto = originals[1]
+        expect(browser.canMoveDraggedPhoto(to: second) && !browser.canMoveDraggedPhoto(to: first),
+               "a dragged photo can move to another folder and not to its own")
+        browser.select(originals[2], modifiers: [.command])
+        expect(!browser.canMoveDraggedPhoto(to: second), "a photo in a multiple selection does not move by a drop")
+        browser.draggedPhoto = nil
+        browser.select(originals[1])
+        browser.select(originals[2], modifiers: [.command])
+
         let reopened = Browser(defaults: defaults, samples: nil)
+        expect(reopened.favorites == [folderURL(first)], "restart restores the favorites")
         try await waitForListing(reopened)
         expect(reopened.folder == browser.folder && reopened.selected == browser.selected, "restart restores location and selection")
         expect(reopened.gridRestore == browser.gridRestore, "restart restores scroll")

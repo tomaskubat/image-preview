@@ -70,6 +70,13 @@ final class Browser {
     @ObservationIgnored private let disk = URL(fileURLWithPath: "/", isDirectory: true)
     @ObservationIgnored private let samples: URL?
     @ObservationIgnored private static let stateKey = "BrowserWindowState"
+    @ObservationIgnored private static let favoritesKey = "FavoriteFolders"
+
+    /// Folders the user keeps at hand above the tree, in the order they were added.
+    private(set) var favorites: [URL] = []
+    /// The photo being dragged out of the grid. A folder row accepts a drop only while this is set,
+    /// so a file dragged in from another app is never moved.
+    @ObservationIgnored var draggedPhoto: URL?
 
     private struct Selection: Codable {
         let files: Set<URL>
@@ -118,6 +125,7 @@ final class Browser {
         ascending = restored?.ascending ?? true
         showHidden = restored?.showHidden ?? false
         roots = [disk] + [self.samples].compactMap { $0 }
+        favorites = (defaults?.stringArray(forKey: Self.favoritesKey) ?? []).map { folderURL(URL(fileURLWithPath: $0)) }
 
         organizationUpdates = Task { [weak self, organization = self.organization, organizationOrigin] in
             for await update in await organization.changes() where update.origin != organizationOrigin {
@@ -348,6 +356,13 @@ final class Browser {
         }
     }
 
+    /// A photo whose file was written anew in its place. A rating belongs to the file it was given to,
+    /// so it is given again to the new one, and every view of the photo is drawn from the new file.
+    func didReplace(_ photo: URL, rating: PhotoRating) async {
+        if rating != .unrated { try? await setRating(rating, for: photo) }
+        photoRevision += 1
+    }
+
     func open(_ directory: URL, record: Bool = true, force: Bool = false, keepViewer: Bool = false) {
         let url = folderURL(directory)
         if folder == url, record { return }
@@ -509,6 +524,12 @@ final class Browser {
         guard let samples else { return true }
         let samplePath = organizationPath(samples).lowercased() + "/"
         return !organizationPath(photo).lowercased().hasPrefix(samplePath)
+    }
+
+    /// Whether dropping the dragged photo on a folder would move it there.
+    func canMoveDraggedPhoto(to destination: URL) -> Bool {
+        guard let photo = draggedPhoto, canChangeLocation(of: photo) else { return false }
+        return folderURL(photo.deletingLastPathComponent()) != folderURL(destination)
     }
 
     func prepareLocationChange(for photo: URL) async throws -> PhotoFileSelection {
@@ -677,6 +698,27 @@ final class Browser {
 
     private var currentSelection: Selection {
         Selection(files: selected, active: active, anchor: anchor, gridLocation: gridLocation)
+    }
+
+    func isFavorite(_ folder: URL) -> Bool { favorites.contains(folderURL(folder)) }
+
+    func addFavorite(_ folder: URL) {
+        let folder = folderURL(folder)
+        guard !favorites.contains(folder) else { return }
+        favorites.append(folder)
+        saveFavorites()
+    }
+
+    func removeFavorite(_ folder: URL) {
+        let folder = folderURL(folder)
+        guard favorites.contains(folder) else { return }
+        favorites.removeAll { $0 == folder }
+        saveFavorites()
+    }
+
+    private func saveFavorites() {
+        // Saved at once and apart from the window state, so a favorite survives a crash and test mode keeps none.
+        defaults?.set(favorites.map(\.path), forKey: Self.favoritesKey)
     }
 
     func saveState() {

@@ -43,15 +43,42 @@ struct EditPreviewSource: Sendable {
     var pixelSize: CGSize { CGSize(width: image.width, height: image.height) }
 }
 
-enum EditExportFormat: Sendable {
-    case jpeg, png
+enum EditExportFormat: String, CaseIterable, Identifiable, Sendable {
+    case jpeg, png, heic, tiff
+
+    var id: Self { self }
 
     var contentType: UTType {
         switch self {
         case .jpeg: .jpeg
         case .png: .png
+        case .heic: .heic
+        case .tiff: .tiff
         }
     }
+
+    var title: String { rawValue.uppercased() }
+    var fileExtension: String { self == .jpeg ? "jpg" : rawValue }
+    /// Lossy formats take a quality. The others store every pixel.
+    var isLossy: Bool { self == .jpeg || self == .heic }
+    var keepsTransparency: Bool { self != .jpeg }
+
+    /// The format that writes the same kind of file as the one read, if the app can write it.
+    init?(contentType: UTType?) {
+        guard let match = Self.allCases.first(where: { contentType?.conforms(to: $0.contentType) == true }) else { return nil }
+        self = match
+    }
+}
+
+/// What Resize and Export write: the format, and optionally a smaller size.
+struct PhotoConversion: Equatable, Sendable {
+    var format: EditExportFormat
+    /// From 0 to 1, for the lossy formats.
+    var quality = 0.9
+    /// The longer edge of the result in pixels. Nil keeps the size of the photo. A photo is never enlarged.
+    var longEdge: Int?
+    /// Camera, date and location tags of the source are written to the result.
+    var keepsMetadata = true
 }
 
 enum EditEngineError: LocalizedError {
@@ -222,7 +249,7 @@ actor EditEngine {
         let pixelFormat: CIFormat = format == .png && original.bitsPerComponent > 8 ? .RGBA16 : .RGBA8
         let rendered = try render(edited, format: pixelFormat)
         try Task.checkCancellation()
-        try encode(rendered, as: format, in: staging)
+        try encode(rendered, as: format, properties: format == .jpeg ? [kCGImageDestinationLossyCompressionQuality: 0.95] : [:], in: staging)
         #if IMAGE_PREVIEW_TESTING
         try beforePublication?()
         #endif
@@ -233,6 +260,117 @@ actor EditEngine {
         try Task.checkCancellation()
         try staging.publish(as: destination.lastPathComponent)
         return target
+    }
+
+    /// Writes the photo in another format or size. The pixels keep their color space and the orientation is applied.
+    /// With `replacingSource` the result takes the place of the source file in one step. Otherwise the destination
+    /// must be a new file, as with an exported copy.
+    @discardableResult
+    func convert(_ url: URL, to destination: URL, _ conversion: PhotoConversion, replacingSource: Bool = false) throws -> URL {
+        let url = url.standardizedFileURL
+        guard destination.isFileURL, !destination.hasDirectoryPath, !destination.lastPathComponent.isEmpty,
+              (0...1).contains(conversion.quality), conversion.longEdge.map({ $0 > 0 }) ?? true else {
+            throw EditEngineError.invalidDestination
+        }
+        guard (url == destination.standardizedFileURL) == replacingSource else { throw EditEngineError.destinationExists }
+        try Task.checkCancellation()
+
+        let requestedParent = destination.deletingLastPathComponent()
+        let parent = try exportLocation.validateDirectory(requestedParent)
+        let input = try EditInput(url: url)
+        let staging = try EditExportStaging(in: parent)
+        let properties = CGImageSourceCopyPropertiesAtIndex(input.source, input.index, nil) as? [CFString: Any] ?? [:]
+        guard let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else {
+            try input.verifyVersion(at: url)
+            throw EditEngineError.unreadablePhoto
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(conversion.longEdge ?? .max, max(width, height)),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard var image = CGImageSourceCreateThumbnailAtIndex(input.source, input.index, options as CFDictionary),
+              CGImageSourceGetStatusAtIndex(input.source, input.index) == .statusComplete else {
+            try input.verifyVersion(at: url)
+            throw EditEngineError.unreadablePhoto
+        }
+        try Task.checkCancellation()
+        if !conversion.format.keepsTransparency, ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo) {
+            image = try flattened(image)
+        }
+
+        var written: [CFString: Any] = conversion.keepsMetadata ? Self.metadata(from: properties, for: image) : [:]
+        if conversion.format.isLossy { written[kCGImageDestinationLossyCompressionQuality] = conversion.quality }
+        try encode(image, as: conversion.format, properties: written, in: staging)
+        #if IMAGE_PREVIEW_TESTING
+        try beforePublication?()
+        #endif
+        let currentParent = try exportLocation.validateDirectory(requestedParent)
+        guard currentParent.path == parent.path, staging.isIn(currentParent) else { throw EditEngineError.invalidDestination }
+        try input.verifyVersion(at: url)
+        try Task.checkCancellation()
+        if replacingSource {
+            try staging.replace(destination.lastPathComponent)
+        } else {
+            try staging.publish(as: destination.lastPathComponent)
+        }
+        return parent.appendingPathComponent(destination.lastPathComponent, isDirectory: false)
+    }
+
+    /// Copies the photo next to itself under a free name: "Name copy", then "Name copy 2" and so on.
+    func duplicate(_ url: URL) throws -> URL {
+        let url = url.standardizedFileURL
+        let parent = try exportLocation.validateDirectory(url.deletingLastPathComponent())
+        let stem = url.deletingPathExtension().lastPathComponent
+        let suffix = url.pathExtension.isEmpty ? "" : "." + url.pathExtension
+        for number in 1...999 {
+            try Task.checkCancellation()
+            let name = stem + " copy" + (number == 1 ? "" : " \(number)") + suffix
+            let copy = parent.appendingPathComponent(name, isDirectory: false)
+            do {
+                // The copy fails when the name is taken, so it never replaces a file.
+                try FileManager.default.copyItem(at: url, to: copy)
+                return copy
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                continue
+            }
+        }
+        throw EditEngineError.destinationExists
+    }
+
+    /// The camera, date and location tags of the source. The orientation is already in the pixels, so it is reset.
+    private static func metadata(from properties: [CFString: Any], for image: CGImage) -> [CFString: Any] {
+        var result: [CFString: Any] = [kCGImagePropertyOrientation: 1]
+        for key in [kCGImagePropertyGPSDictionary, kCGImagePropertyIPTCDictionary, kCGImagePropertyExifAuxDictionary] {
+            result[key] = properties[key]
+        }
+        if var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = nil
+            result[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        if var exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = image.width
+            exif[kCGImagePropertyExifPixelYDimension] = image.height
+            result[kCGImagePropertyExifDictionary] = exif
+        }
+        return result
+    }
+
+    /// The image on white, for a format without transparency.
+    private func flattened(_ image: CGImage) throws -> CGImage {
+        let space = image.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? outputColorSpace
+        guard let context = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { throw EditEngineError.renderingFailed }
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(bounds)
+        context.draw(image, in: bounds)
+        guard let result = context.makeImage() else { throw EditEngineError.renderingFailed }
+        return result
     }
 
     private func apply(_ recipe: EditRecipe, to image: CIImage) throws -> CIImage {
@@ -292,12 +430,12 @@ actor EditEngine {
         return rendered
     }
 
-    private func encode(_ image: CGImage, as format: EditExportFormat, in staging: EditExportStaging) throws {
+    private func encode(_ image: CGImage, as format: EditExportFormat, properties: [CFString: Any],
+                        in staging: EditExportStaging) throws {
         let consumer = try staging.makeConsumer()
         guard let writer = CGImageDestinationCreateWithDataConsumer(consumer, format.contentType.identifier as CFString, 1, nil) else {
             throw EditEngineError.encodingFailed
         }
-        let properties: [CFString: Any] = format == .jpeg ? [kCGImageDestinationLossyCompressionQuality: 0.95] : [:]
         CGImageDestinationAddImage(writer, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(writer) else { throw EditEngineError.encodingFailed }
     }
@@ -386,6 +524,11 @@ private final class EditExportStaging {
             if code == EEXIST { throw EditEngineError.destinationExists }
             throw Self.posixError(code)
         }
+    }
+
+    /// Puts the staged file in the place of an existing one in a single step, so a reader sees the old file or the new one.
+    func replace(_ filename: String) throws {
+        guard renameat(directory, Self.imageName, parent, filename) == 0 else { throw Self.posixError() }
     }
 
     private static func isSameDirectory(_ descriptor: Int32, relativeTo parent: Int32, name: String) -> Bool {

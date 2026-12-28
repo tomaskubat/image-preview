@@ -408,8 +408,7 @@ struct PhotoEditor: View {
         panel.isExtensionHidden = false
         panel.directoryURL = EditExportLocation.current.suggestedDirectory(for: url)
         let name = url.deletingPathExtension().lastPathComponent + " Copy"
-        let fileExtension = pendingFormat == .jpeg ? "jpg" : "png"
-        panel.nameFieldStringValue = name + "." + fileExtension
+        panel.nameFieldStringValue = name + "." + pendingFormat.fileExtension
         choosingDestination = true
         let completion: (NSApplication.ModalResponse) -> Void = { response in
             withExtendedLifetime(delegate) {
@@ -446,7 +445,7 @@ struct PhotoEditor: View {
 }
 
 @MainActor
-private final class NewCopySaveDelegate: NSObject, NSOpenSavePanelDelegate {
+final class NewCopySaveDelegate: NSObject, NSOpenSavePanelDelegate {
     func panel(_ sender: Any, didChangeToDirectoryURL url: URL?) {
         guard let panel = sender as? NSSavePanel, let url else { return }
         panel.canCreateDirectories = !EditExportLocation.current.isProtectedDirectory(url)

@@ -1,8 +1,13 @@
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 struct PhotoMetadata: Sendable {
     let readable: Bool
+    /// The image format the file holds.
+    let contentType: UTType?
+    /// The short name of that format, such as HEIC or JPEG.
+    var format: String? { contentType?.preferredFilenameExtension?.uppercased() }
     let fileSize: Int64?
     let pixelWidth: Int?
     let pixelHeight: Int?
@@ -22,15 +27,30 @@ struct PhotoMetadata: Sendable {
             let freshURL = URL(fileURLWithPath: url.path, isDirectory: false)
             let size = (try? freshURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map(Int64.init)
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            let properties = CGImageSourceCreateWithURL(freshURL as CFURL, options).flatMap {
-                CGImageSourceCopyPropertiesAtIndex($0, 0, options) as? [CFString: Any]
-            }
-            return Self(fileSize: size, properties: properties)
+            let source = CGImageSourceCreateWithURL(freshURL as CFURL, options)
+            let properties = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, options) as? [CFString: Any] }
+            let type = source.flatMap(CGImageSourceGetType).flatMap { UTType($0 as String) }
+            return Self(fileSize: size, type: type, properties: properties)
         }
     }
 
-    private init(fileSize: Int64?, properties: [CFString: Any]?) {
+    /// The width and height of the photo as it is shown, after its stored orientation is applied.
+    var displayedSize: (width: Int, height: Int)? {
+        guard let pixelWidth, let pixelHeight else { return nil }
+        let turned = [.left, .leftMirrored, .right, .rightMirrored].contains(orientation)
+        return turned ? (pixelHeight, pixelWidth) : (pixelWidth, pixelHeight)
+    }
+
+    /// The format and the displayed size on one line, for example "HEIC · 3024 × 4032".
+    var summary: String? {
+        let size = displayedSize.map { "\($0.width) × \($0.height)" }
+        let parts = [format, size].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private init(fileSize: Int64?, type: UTType?, properties: [CFString: Any]?) {
         readable = properties != nil
+        contentType = type
         self.fileSize = fileSize
         pixelWidth = properties?[kCGImagePropertyPixelWidth] as? Int
         pixelHeight = properties?[kCGImagePropertyPixelHeight] as? Int

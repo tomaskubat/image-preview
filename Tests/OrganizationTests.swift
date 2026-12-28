@@ -201,10 +201,23 @@ struct OrganizationTests {
         expect(metadata?.iso == 200 && abs((metadata?.exposureSeconds ?? 0) - 0.008) < 0.000001 && metadata?.aperture == 2.8,
                "ISO, shutter speed and aperture tags")
         expect(metadata?.capturedAt?.hasPrefix("2024-07-14 08:32:20") == true, "capture date retains local camera time")
+        expect(metadata?.format == "JPEG" && metadata?.summary == "JPEG · 4 × 8", "a turned photo reports the size it is shown at")
 
         let noExif = await PhotoMetadata.read(plain)
         expect(noExif?.readable == true && noExif?.pixelWidth == 8 && noExif?.camera == nil && noExif?.capturedAt == nil,
                "metadata without EXIF")
+        expect(noExif?.summary == "\(plain.pathExtension.uppercased()) · 8 × 4", "an upright photo reports its stored size")
+
+        // HEIC is what Apple Photos exports. The name carries an upper-case extension, as cameras write it.
+        let exports = try directory("Photos Export", in: source.deletingLastPathComponent())
+        let heic = exports.appendingPathComponent("IMG_0001.HEIC")
+        try makeImage(heic, type: .heic, withEXIF: true, width: 64, height: 32)
+        let listed = try FolderContents.read(exports).photos.map(\.lastPathComponent)
+        expect(listed == ["IMG_0001.HEIC"], "a folder lists HEIC photos")
+        let exported = await PhotoMetadata.read(heic)
+        expect(exported?.summary == "HEIC · 32 × 64" && exported?.camera == "Image Preview Fixture Camera", "HEIC format, size and camera")
+        let decoded = await PhotoImages.shared.image(heic, maxPixels: 512, thumbnail: true)
+        expect(decoded?.width == 32 && decoded?.height == 64, "a HEIC thumbnail is decoded upright")
         let corrupt = source.appendingPathComponent("Broken.jpg")
         try Data([75, 0, 7]).write(to: corrupt)
         let broken = await PhotoMetadata.read(corrupt)
@@ -289,14 +302,14 @@ struct OrganizationTests {
         }
     }
 
-    private static func makeImage(_ url: URL, type: UTType, withEXIF: Bool) throws {
-        let bitmap = CGContext(data: nil, width: 8, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+    private static func makeImage(_ url: URL, type: UTType, withEXIF: Bool, width: Int = 8, height: Int = 4) throws {
+        let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         guard let bitmap, let target = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
             fatalError("fixture image could not be created")
         }
         bitmap.setFillColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
-        bitmap.fill(CGRect(x: 0, y: 0, width: 8, height: 4))
+        bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
         guard let image = bitmap.makeImage() else { fatalError("fixture image could not be rendered") }
         let properties: [CFString: Any] = [
             kCGImagePropertyOrientation: 6,

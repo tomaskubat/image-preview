@@ -63,6 +63,88 @@ struct EditEngineTests {
         print("PASS changes to the opened source invalidate the editor snapshot")
         try await invalidInputs(engine, in: folder)
         print("PASS invalid crop, adjustment, photo, and cancellation handling")
+        try await conversions(engine, in: folder)
+        print("PASS resize presets and sizes, format export, kept and omitted metadata, replaced original, duplicate")
+    }
+
+    private static func conversions(_ engine: EditEngine, in parent: URL) async throws {
+        let folder = parent.appendingPathComponent("Conversions", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+
+        let portrait = PhotoResizePlan(width: 3000, height: 4000)
+        try expect(portrait.offers(.small) && portrait.offers(.medium) && portrait.offers(.large), "a large photo offers every preset")
+        try expect(portrait.suggestedLongEdge == 2048 && portrait.size(longEdge: 2048) == (1536, 2048), "medium keeps the proportions of a portrait")
+        try expect(portrait.longEdge(forWidth: 1500) == 2000 && portrait.longEdge(forHeight: 1000) == 1000, "a typed side gives the long edge")
+        try expect(portrait.size(longEdge: 9000) == (3000, 4000) && portrait.percent(longEdge: 1000) == 25, "a photo is never enlarged")
+        let small = PhotoResizePlan(width: 1280, height: 900)
+        try expect(small.offers(.small) && !small.offers(.medium) && small.suggestedLongEdge == 1024, "presets larger than the photo are not offered")
+        try expect(PhotoResizePlan(width: 640, height: 480).suggestedLongEdge == 320, "a small photo starts at half its size")
+        try expect(EditExportFormat(contentType: .heic) == .heic && EditExportFormat(contentType: .webP) == nil, "only writable formats match")
+
+        // 96 × 48 stored pixels, shown as 48 × 96 after orientation 6.
+        let source = folder.appendingPathComponent("Turned.jpg")
+        try write(bitmap(width: 96, height: 48) { x, _ in x < 48 ? red : blue }, as: .jpeg, to: source, properties: [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 50, kCGImagePropertyGPSLatitudeRef: "N"],
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFModel: "Fixture Camera"],
+        ])
+        let original = try Data(contentsOf: source)
+
+        for format in EditExportFormat.allCases {
+            let copy = folder.appendingPathComponent("Export.\(format.fileExtension)")
+            try await engine.convert(source, to: copy, PhotoConversion(format: format))
+            let image = try read(copy)
+            let written = try properties(copy)
+            try expect(image.width == 48 && image.height == 96, "\(format.title) export is upright at full size")
+            try expect((written[kCGImagePropertyOrientation] as? Int ?? 1) == 1, "\(format.title) export has no pending rotation")
+            let model = (written[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFModel] as? String
+            try expect(model == "Fixture Camera" && written[kCGImagePropertyGPSDictionary] != nil, "\(format.title) export keeps camera and location")
+            let type = CGImageSourceCreateWithURL(copy as CFURL, nil).flatMap(CGImageSourceGetType) as String?
+            try expect(type == format.contentType.identifier, "\(format.title) export is written in its format")
+        }
+        let bare = folder.appendingPathComponent("Bare.jpg")
+        try await engine.convert(source, to: bare, PhotoConversion(format: .jpeg, keepsMetadata: false))
+        let bareProperties = try properties(bare)
+        try expect(bareProperties[kCGImagePropertyGPSDictionary] == nil && bareProperties[kCGImagePropertyTIFFDictionary] == nil
+                   || (bareProperties[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFModel] == nil,
+                   "an export without metadata omits camera and location")
+
+        let resized = folder.appendingPathComponent("Resized.jpg")
+        try await engine.convert(source, to: resized, PhotoConversion(format: .jpeg, longEdge: 32))
+        let plan = PhotoResizePlan(width: 48, height: 96)
+        let smaller = try read(resized)
+        try expect((smaller.width, smaller.height) == plan.size(longEdge: 32), "the resized copy has the size the sheet shows")
+        try expect(try pixel(smaller, x: 8, y: 4).isNear(red, tolerance: 40), "the resized copy keeps the picture")
+        try await expectFailure(.destinationExists) {
+            try await engine.convert(source, to: resized, PhotoConversion(format: .jpeg, longEdge: 16))
+        }
+        try await expectFailure(.destinationExists) {
+            try await engine.convert(source, to: source, PhotoConversion(format: .jpeg, longEdge: 16))
+        }
+        try expect(try Data(contentsOf: source) == original, "export and resize to a copy leave the source byte-identical")
+
+        let transparent = folder.appendingPathComponent("Clear.png")
+        try write(bitmap(width: 16, height: 16) { _, _ in Pixel(0, 0, 0, 0) }, as: .png, to: transparent)
+        let matte = folder.appendingPathComponent("Clear.jpg")
+        try await engine.convert(transparent, to: matte, PhotoConversion(format: .jpeg))
+        try expect(try pixel(read(matte), x: 8, y: 8).isNear(Pixel(255, 255, 255), tolerance: 2), "transparency turns white in JPEG")
+
+        let replaced = folder.appendingPathComponent("Replaced.jpg")
+        try FileManager.default.copyItem(at: source, to: replaced)
+        try await expectFailure(.destinationExists) {
+            try await engine.convert(replaced, to: resized, PhotoConversion(format: .jpeg, longEdge: 16), replacingSource: true)
+        }
+        try await engine.convert(replaced, to: replaced, PhotoConversion(format: .jpeg, longEdge: 24), replacingSource: true)
+        let now = try read(replaced)
+        try expect(now.width == 12 && now.height == 24, "the original is replaced with the resized photo")
+        try expect(try Data(contentsOf: resized) != original && Data(contentsOf: source) == original, "replacing touches only its own file")
+
+        let first = try await engine.duplicate(source)
+        let second = try await engine.duplicate(source)
+        try expect(first.lastPathComponent == "Turned copy.jpg" && second.lastPathComponent == "Turned copy 2.jpg", "duplicates take free names")
+        try expect(try Data(contentsOf: first) == original && Data(contentsOf: second) == original, "a duplicate is byte-identical")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix(".image-preview-export") }
+        try expect(leftovers.isEmpty, "no staging folder is left behind")
     }
 
     private static func orientations(_ engine: EditEngine, in folder: URL) async throws {
