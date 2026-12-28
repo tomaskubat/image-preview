@@ -206,7 +206,40 @@ struct BrowserTests {
         try await waitForListing(relaunched)
         expect(relaunched.folder == folderURL(visited) && relaunched.active == openedPhoto, "leaving the viewer still reveals the opened photo")
 
+        // The Trash of the tests is a plain removal, so a run leaves nothing in the user's Trash.
+        let album = fixture.appendingPathComponent("Album", isDirectory: true)
+        try files.createDirectory(at: album, withIntermediateDirectories: false)
+        for name in ["A.jpg", "B.jpg", "C.jpg", "D.jpg"] { try Data().write(to: album.appendingPathComponent(name)) }
+        let sorting = Browser(defaults: leavingDefaults, samples: nil, moveToTrash: { try FileManager.default.removeItem(at: $0) })
+        sorting.open(album)
+        try await waitForListing(sorting)
+        let shots = sorting.photos
+        expect(!sorting.canTrash([]) && !sorting.canTrash([album.appendingPathComponent("Elsewhere.jpg")]), "only listed photos go to the Trash")
+        sorting.select(shots[1])
+        try await sorting.trash([shots[1]])
+        try await waitFor { sorting.photos.count == 3 }
+        expect(sorting.selected == [shots[2]] && sorting.active == shots[2], "after a removal the next photo is selected")
+        sorting.select(shots[3], modifiers: [.command])
+        try await sorting.trash([shots[2], shots[3]])
+        try await waitFor { sorting.photos.count == 1 }
+        expect(sorting.selected == [shots[0]], "removing the last photos selects the one before them")
+        expect(!files.fileExists(atPath: shots[3].path) && files.fileExists(atPath: shots[0].path), "only the chosen photos are removed")
+
+        let copy = album.appendingPathComponent("A copy.jpg")
+        try files.copyItem(at: shots[0], to: copy)
+        sorting.didDuplicate(as: URL(fileURLWithPath: "/tmp" + String(copy.path.dropFirst("/private/tmp".count))))
+        try await waitFor { sorting.photos.count == 2 }
+        expect(sorting.selected.map(\.lastPathComponent) == ["A copy.jpg"] && sorting.active?.lastPathComponent == "A copy.jpg",
+               "a duplicate is selected, also when its path is spelled another way")
+
         print("Browser tests passed")
+    }
+
+    @MainActor
+    private static func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !condition() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        expect(condition(), "the browser reached the expected state")
     }
 
     @MainActor

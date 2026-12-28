@@ -156,6 +156,10 @@ private struct FolderRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            // The first click opens the folder. A second one shows or hides its subfolders, like the arrow does.
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                if browser.canExpand(url) { browser.toggle(url) }
+            })
             .accessibilityAddTraits(active ? .isSelected : [])
         }
         .padding(.horizontal, 5)

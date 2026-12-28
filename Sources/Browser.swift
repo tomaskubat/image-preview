@@ -69,6 +69,7 @@ final class Browser {
     @ObservationIgnored private var launchFolder: URL?
     @ObservationIgnored private let disk = URL(fileURLWithPath: "/", isDirectory: true)
     @ObservationIgnored private let samples: URL?
+    @ObservationIgnored private let moveToTrash: @Sendable (URL) throws -> Void
     @ObservationIgnored private static let stateKey = "BrowserWindowState"
     @ObservationIgnored private static let favoritesKey = "FavoriteFolders"
 
@@ -113,8 +114,10 @@ final class Browser {
     init(
         defaults: UserDefaults = .standard,
         samples: URL? = Bundle.main.resourceURL?.appendingPathComponent("Samples", isDirectory: true),
-        organization: PhotoOrganization? = nil
+        organization: PhotoOrganization? = nil,
+        moveToTrash: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
     ) {
+        self.moveToTrash = moveToTrash
         let testMode = defaults.bool(forKey: "ImagePreviewTestMode")
         let defaults = testMode ? nil : defaults
         self.defaults = defaults
@@ -329,8 +332,42 @@ final class Browser {
         open(folder, record: false, force: true, keepViewer: session?.isExternal == true)
     }
 
-    func didExportCopy(_ copy: URL) {
-        let destination = folderURL(copy.deletingLastPathComponent())
+    func didExportCopy(_ copy: URL) { didChangeFiles(in: copy.deletingLastPathComponent()) }
+
+    /// A copy made next to its photo. The grid shows it and selects it, as Finder does with a duplicate.
+    func didDuplicate(as copy: URL) { didChangeFiles(in: copy.deletingLastPathComponent(), selecting: copy.lastPathComponent) }
+
+    /// Whether these photos can go to the Trash: they are listed in the grid and are not bundled samples.
+    func canTrash(_ photos: [URL]) -> Bool {
+        session == nil && !photos.isEmpty && photos.allSatisfy { photoIndices[$0] != nil && !isSample($0) }
+    }
+
+    /// Moves the photos to the Trash, where Finder can put them back. The grid then selects the photo that followed them.
+    func trash(_ doomed: [URL]) async throws {
+        guard canTrash(doomed), let folder else { return }
+        let gone = Set(doomed)
+        let positions = doomed.compactMap { photoIndices[$0] }
+        let following = positions.max().flatMap { last in photos[(last + 1)...].first { !gone.contains($0) } }
+        let preceding = positions.min().flatMap { first in photos[..<first].last { !gone.contains($0) } }
+        let failure = await Task.detached(priority: .userInitiated) { [moveToTrash] () -> String? in
+            var failure: String?
+            for photo in doomed {
+                do {
+                    try moveToTrash(photo)
+                } catch {
+                    failure = failure ?? error.localizedDescription
+                }
+            }
+            return failure
+        }.value
+        didChangeFiles(in: folder, selecting: (following ?? preceding)?.lastPathComponent)
+        if let failure { throw PhotoTrashError(message: failure) }
+    }
+
+    /// Reads the open folder again after files in `directory` changed. The selection is kept,
+    /// or moves to the photo named `selecting` when the folder lists it.
+    private func didChangeFiles(in directory: URL, selecting: String? = nil) {
+        let destination = folderURL(directory)
         listings.invalidate(under: destination)
         guard let folder,
               organizationPath(folder.resolvingSymlinksInPath()) == organizationPath(destination.resolvingSymlinksInPath()) else { return }
@@ -351,7 +388,12 @@ final class Browser {
             guard matching != self.photos else { return }
             self.lastGridClick = nil
             self.replacePhotos(matching)
-            self.restoreSelection(selection)
+            if let target = selecting.flatMap({ name in matching.first { $0.lastPathComponent == name } }) {
+                self.select(target)
+                self.scrollTarget = target
+            } else {
+                self.restoreSelection(selection)
+            }
             self.saveState()
         }
     }
@@ -521,9 +563,14 @@ final class Browser {
 
     func canChangeLocation(of photo: URL) -> Bool {
         guard photo == viewedPhoto || (session == nil && selected == [photo]) else { return false }
-        guard let samples else { return true }
+        return !isSample(photo)
+    }
+
+    /// The bundled samples live inside the app, where no file is moved, renamed or removed.
+    private func isSample(_ photo: URL) -> Bool {
+        guard let samples else { return false }
         let samplePath = organizationPath(samples).lowercased() + "/"
-        return !organizationPath(photo).lowercased().hasPrefix(samplePath)
+        return organizationPath(photo).lowercased().hasPrefix(samplePath)
     }
 
     /// Whether dropping the dragged photo on a folder would move it there.
@@ -875,4 +922,9 @@ private final class FirstToFinish {
         continuation?.resume()
         continuation = nil
     }
+}
+
+struct PhotoTrashError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }

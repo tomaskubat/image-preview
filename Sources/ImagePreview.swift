@@ -87,6 +87,9 @@ final class PhotoOpenDelegate: NSObject, NSApplicationDelegate {
     }
 
     func detach(_ window: NSWindow) { targets.removeObject(forKey: window) }
+
+    // Closing the last window quits the app. It has nothing to do without a window.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
 @Observable @MainActor
@@ -146,12 +149,13 @@ struct BrowserWindow: View {
     @FocusState private var keyboardFocus: Bool
     @State private var browser = Browser()
     @State private var openTarget = PhotoOpenTarget()
-    @State private var thumbnailWidth = 162.0
+    @AppStorage("thumbnailWidth") private var thumbnailWidth = 162.0
     @State private var photoSheet: PhotoSheet?
     @State private var photoNotice: PhotoNotice?
     @State private var pendingExport: URL?
     @State private var confirmingLocation: (prompt: PhotoFilePrompt, name: String)?
     @State private var locationBusy = false
+    @State private var pendingTrash: [URL] = []
     @State private var loadingSlowly = false
     @State private var settledStatus = SettledStatus()
 
@@ -228,6 +232,8 @@ struct BrowserWindow: View {
                     .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .return, .space]) {
                         handleGridKey($0, columnCount: columnCount)
                     }
+                    // The Delete key arrives as the system's delete command, not as a key press.
+                    .onDeleteCommand { requestTrash(browser.photos.filter(browser.selected.contains)) }
                 }
             }
         }
@@ -278,6 +284,15 @@ struct BrowserWindow: View {
             }
         } message: { notice in
             Text(notice.message)
+        }
+        .confirmationDialog(trashTitle, isPresented: Binding(
+            get: { !pendingTrash.isEmpty },
+            set: { if !$0 { pendingTrash = [] } }
+        ), titleVisibility: .visible) {
+            Button("Move to Trash", role: .destructive) { trash(pendingTrash) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You can put \(pendingTrash.count == 1 ? "it" : "them") back from the Trash in Finder.")
         }
         .task(id: browser.loading) {
             // A folder that lists within a moment replaces the grid directly, without a spinner in between.
@@ -415,6 +430,7 @@ struct BrowserWindow: View {
 
     private var canPresentPhotoSheet: Bool {
         photoSheet == nil && photoNotice == nil && pendingExport == nil && confirmingLocation == nil && !locationBusy
+            && pendingTrash.isEmpty
     }
 
     private func openRequestedPhotos() {
@@ -433,7 +449,32 @@ struct BrowserWindow: View {
         photoSheet = .edit(photo)
     }
 
-    /// Copies the photo next to itself, with its rating. The grid shows the copy and keeps the selection.
+    private var trashTitle: String {
+        pendingTrash.count == 1
+            ? "Move “\(pendingTrash[0].lastPathComponent)” to the Trash?"
+            : "Move \(pendingTrash.count) photos to the Trash?"
+    }
+
+    /// Asks before anything goes to the Trash, from the context menu and from the Delete key alike.
+    private func requestTrash(_ photos: [URL]) {
+        guard canPresentPhotoSheet, browser.canTrash(photos) else { return }
+        pendingTrash = photos
+    }
+
+    private func trash(_ photos: [URL]) {
+        locationBusy = true
+        Task {
+            defer { locationBusy = false }
+            do {
+                try await browser.trash(photos)
+            } catch {
+                photoNotice = .failure(error.localizedDescription)
+            }
+            keyboardFocus = true
+        }
+    }
+
+    /// Copies the photo next to itself, with its rating. The grid shows the copy and selects it.
     private func duplicatePhoto(_ photo: URL) {
         guard canEditPhoto(photo) else { return }
         let rating = browser.rating(of: photo)
@@ -443,7 +484,8 @@ struct BrowserWindow: View {
             do {
                 let copy = try await EditEngine.shared.duplicate(photo)
                 if rating != .unrated { try? await browser.setRating(rating, for: copy) }
-                browser.didExportCopy(copy)
+                browser.didDuplicate(as: copy)
+                keyboardFocus = true
             } catch {
                 photoNotice = .failure(error.localizedDescription)
             }
@@ -527,12 +569,12 @@ struct BrowserWindow: View {
 
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.addItem(PhotoContextMenuItem("View Photo") { browser.show(photo) })
-        let edit = PhotoContextMenuItem("Edit Photo") { editPhoto(photo) }
+        menu.addItem(PhotoContextMenuItem("View") { browser.show(photo) })
+        let edit = PhotoContextMenuItem("Edit") { editPhoto(photo) }
         edit.isEnabled = canEditPhoto(photo)
         menu.addItem(edit)
-        let resize = PhotoContextMenuItem("Resize…") { if canEditPhoto(photo) { photoSheet = .resize(photo) } }
-        let export = PhotoContextMenuItem("Export…") { if canEditPhoto(photo) { photoSheet = .export(photo) } }
+        let resize = PhotoContextMenuItem("Resize") { if canEditPhoto(photo) { photoSheet = .resize(photo) } }
+        let export = PhotoContextMenuItem("Export") { if canEditPhoto(photo) { photoSheet = .export(photo) } }
         let duplicate = PhotoContextMenuItem("Duplicate") { duplicatePhoto(photo) }
         resize.isEnabled = edit.isEnabled
         export.isEnabled = edit.isEnabled
@@ -562,6 +604,14 @@ struct BrowserWindow: View {
         move.isEnabled = rename.isEnabled
         menu.addItem(rename)
         menu.addItem(move)
+        menu.addItem(.separator())
+        // The command covers the whole selection when the clicked photo is part of one.
+        let doomed = browser.photos.filter(browser.selected.contains)
+        let trash = PhotoContextMenuItem(doomed.count > 1 ? "Move \(doomed.count) Photos to Trash" : "Move to Trash") {
+            requestTrash(doomed)
+        }
+        trash.isEnabled = canPresentPhotoSheet && browser.canTrash(doomed)
+        menu.addItem(trash)
         return menu
     }
 
@@ -796,11 +846,6 @@ private struct SidebarPreview: View {
                         .help(url.lastPathComponent)
                 }
                 Spacer(minLength: 0)
-                if let url = browser.active {
-                    PhotoActionsMenu(browser: browser, photo: url, canPresent: canPresent, actions: actions)
-                        .menuIndicator(.hidden)
-                        .photoActionStyle()
-                }
             }
             if let url = browser.active {
                 HStack(spacing: 5) {
@@ -823,7 +868,38 @@ private struct SidebarPreview: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+        .overlay {
+            // A right-click anywhere in the pane opens the menu of the photo, the same one its thumbnail has.
+            if let url = browser.active {
+                ContextMenuArea { actions.contextMenu(url) }
+                    .accessibilityHidden(true)
+            }
+        }
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Opens a context menu on a right-click or a Control-click and lets every other click through to the views under it.
+private struct ContextMenuArea: NSViewRepresentable {
+    let menu: () -> NSMenu
+
+    func makeNSView(context: Context) -> MenuView { MenuView() }
+    func updateNSView(_ view: MenuView, context: Context) { view.makeMenu = menu }
+
+    final class MenuView: NSView {
+        var makeMenu: () -> NSMenu = { NSMenu() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let event = NSApp.currentEvent else { return nil }
+            let controlClick = event.type == .leftMouseDown && event.modifierFlags.contains(.control)
+            return event.type == .rightMouseDown || controlClick ? super.hitTest(point) : nil
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? { makeMenu() }
+
+        override func mouseDown(with event: NSEvent) {
+            NSMenu.popUpContextMenu(makeMenu(), with: event, for: self)
+        }
     }
 }
 
