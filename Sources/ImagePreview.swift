@@ -239,6 +239,8 @@ struct BrowserWindow: View {
                     }
                     // The Delete key arrives as the system's delete command, not as a key press.
                     .onDeleteCommand { requestTrash(browser.photos.filter(browser.selected.contains)) }
+                    // Edit > Copy and ⌘C while the grid has the keyboard.
+                    .onCommand(#selector(NSText.copy(_:))) { PhotoPasteboard.write(browser.photos.filter(browser.selected.contains)) }
                 }
             }
         }
@@ -691,6 +693,15 @@ struct BrowserWindow: View {
         let ratingItem = NSMenuItem(title: "Rating", action: nil, keyEquivalent: "")
         ratingItem.submenu = ratingMenu
         menu.addItem(ratingItem)
+        menu.addItem(.separator())
+        let copy = PhotoContextMenuItem("Copy" + many) { PhotoPasteboard.write(chosen) }
+        copy.keyEquivalent = "c"
+        menu.addItem(copy)
+        menu.addItem(PhotoSharing.menuItem(for: chosen))
+        menu.addItem(PhotoContextMenuItem("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(chosen) })
+        let openWith = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
+        openWith.submenu = PhotoOpenWith.menu(for: chosen)
+        menu.addItem(openWith)
         menu.addItem(.separator())
         let rename: PhotoContextMenuItem
         let move: PhotoContextMenuItem

@@ -83,6 +83,8 @@ Resize and Export keep the color space of the photo and apply its orientation to
 
 **Move to Trash** in the context menu, or the Delete key in the grid, moves the selected photos to the Trash after a confirmation. Undo or Finder can put them back. The bundled samples stay.
 
+The context menu also has **Copy** (⌘C in the grid), **Share**, **Show in Finder** and **Open With**. Copy puts the photos on the clipboard as files, so Finder pastes copies and other apps paste the picture. Open With lists the apps that can open the photo, the default one first.
+
 ### Several photos at once
 
 Select photos with ⌘ or ⇧ and right-click one of them. Resize, Export, Duplicate, Rename, Move To and Move to Trash then cover the whole selection, and the menu names the count. Resize and Export ask for one folder for the results, or replace the originals. **Rename N Photos…** gives the photos one name and a running number in the order of the grid, such as `Trip 01`, `Trip 02`. Dragging a selected photo onto a folder in the sidebar moves the selection. A banner shows the progress with a Stop button. A photo that cannot be processed is skipped, and the first reason is reported at the end.

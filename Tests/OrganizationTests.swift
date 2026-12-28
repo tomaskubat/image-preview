@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import ImageIO
@@ -25,6 +26,7 @@ struct OrganizationTests {
 
         try await checkMetadata(photo: photo, plain: plain, bytes: bytes, source: source)
         try await checkRatingAttributes(in: fixture)
+        try await checkQuickActions(photo: photo, plain: plain, bytes: bytes)
         try await organization.setRating(.five, for: photo)
         let restored = PhotoOrganization(databaseURL: library, samples: samples)
         let ratings = try await restored.ratings(in: source)
@@ -192,6 +194,27 @@ struct OrganizationTests {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         guard predicate() else { fatalError("the browser did not reach the expected state. \(diagnostic())", line: line) }
+    }
+
+    /// Copy and Open With. The copy goes to a pasteboard of the test, so the user's clipboard is left alone.
+    @MainActor
+    private static func checkQuickActions(photo: URL, plain: URL, bytes: Data) async throws {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("image-preview-tests-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        PhotoPasteboard.write([photo], to: pasteboard)
+        let one = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        expect(one?.map(\.path) == [photo.path], "a copied photo is on the pasteboard as its file")
+        expect(pasteboard.data(forType: NSPasteboard.PasteboardType(UTType.jpeg.identifier)) == bytes, "one photo is also offered as the picture itself")
+        PhotoPasteboard.write([photo, plain], to: pasteboard)
+        let two = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        expect(two?.map(\.path) == [photo.path, plain.path], "a selection is copied as files in order")
+        expect(pasteboard.data(forType: NSPasteboard.PasteboardType(UTType.jpeg.identifier)) == nil, "a selection carries no single picture")
+        PhotoPasteboard.write([], to: pasteboard)
+        expect(pasteboard.pasteboardItems?.count == 2, "copying nothing keeps what was there")
+
+        let apps = PhotoOpenWith.applications(for: photo)
+        expect(!apps.contains(Bundle.main.bundleURL.standardizedFileURL) && Set(apps).count == apps.count, "Open With lists each other app once")
+        expect(PhotoOpenWith.menu(for: [photo]).items.contains { !$0.isSeparatorItem }, "the Open With menu is never empty")
     }
 
     /// Ratings written to the files themselves, which is how the app outside a test session keeps them.
