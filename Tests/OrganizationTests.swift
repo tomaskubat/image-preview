@@ -1,0 +1,306 @@
+import Darwin
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+@main
+struct OrganizationTests {
+    static func main() async throws {
+        let files = FileManager.default
+        let fixture = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("image-preview-organization-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: fixture, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: fixture) }
+        let source = try directory("Source", in: fixture)
+        let target = try directory("Destination", in: fixture)
+        let samples = try directory("Samples", in: fixture)
+        let library = fixture.appendingPathComponent("Support/Ratings.sqlite3")
+        let organization = PhotoOrganization(databaseURL: library, samples: samples)
+
+        let photo = source.appendingPathComponent("Příliš žluťoučký.JPG")
+        try makeImage(photo, type: .jpeg, withEXIF: true)
+        let bytes = try Data(contentsOf: photo)
+        let plain = source.appendingPathComponent("Plain.png")
+        try makeImage(plain, type: .png, withEXIF: false)
+
+        try await checkMetadata(photo: photo, plain: plain, bytes: bytes, source: source)
+        try await organization.setRating(.five, for: photo)
+        let restored = PhotoOrganization(databaseURL: library, samples: samples)
+        let ratings = try await restored.ratings(in: source)
+        expect(ratings[photo] == .five && ratings[plain] == .unrated, "ratings survive opening a fresh database connection")
+        expect(PhotoRatingFilter.rating(.five).apply(to: [plain, photo], ratings: ratings) == [photo], "five star filter")
+        expect(PhotoRatingFilter.rating(.unrated).apply(to: [plain, photo], ratings: ratings) == [plain], "unrated filter")
+        expect(PhotoRatingFilter.all.apply(to: [plain, photo], ratings: ratings) == [plain, photo], "all ratings preserve listing order")
+        let largeListing = (0..<10_000).map { source.appendingPathComponent("Image-\($0).jpg") } + [photo]
+        expect(PhotoRatingFilter.rating(.five).apply(to: largeListing, ratings: ratings) == [photo], "a rating snapshot filters a large folder")
+        let originalBytes = try Data(contentsOf: photo)
+        expect(originalBytes == bytes, "ratings and metadata leave photo data unchanged")
+        let isolated = PhotoOrganization(databaseURL: nil, samples: nil)
+        let isolatedRatings = try await isolated.ratings(in: source)
+        expect(isolatedRatings[photo] == .unrated, "an in-memory library does not use persistent ratings")
+
+        let chosen = try await organization.selectFile(photo)
+        for invalid in ["", "  ", ".", "..", "new/name", "New:Name", "New\u{0}Name", "Line\nbreak"] {
+            await rejects(.invalidName) { _ = try await organization.rename(chosen, to: invalid) }
+        }
+        await rejects(.unchangedName) { _ = try await organization.rename(chosen, to: "Příliš žluťoučký") }
+        await rejects(.sameFolder) { _ = try await organization.move(chosen, to: source) }
+
+        let renamed = try await organization.rename(chosen, to: "Nová fotka").destination
+        expect(renamed.lastPathComponent == "Nová fotka.JPG", "rename preserves Unicode text and extension case")
+        expect(!files.fileExists(atPath: photo.path), "rename removes the prior path")
+        let afterRename = try await restored.ratings(in: source)
+        expect(afterRename[photo] == .unrated && afterRename[renamed] == .five, "rename transfers the persisted rating")
+
+        let occupied = target.appendingPathComponent(renamed.lastPathComponent)
+        let existing = Data([13, 135, 8])
+        try existing.write(to: occupied)
+        try await organization.setRating(.two, for: occupied)
+        let moveSelection = try await organization.selectFile(renamed)
+        await rejects(.conflict) { _ = try await organization.move(moveSelection, to: target) }
+        let occupiedBytes = try Data(contentsOf: occupied)
+        let afterConflict = try await restored.ratings(in: target)
+        let afterConflictSource = try await restored.ratings(in: source)
+        expect(occupiedBytes == existing && afterConflict[occupied] == .two && afterConflictSource[renamed] == .five,
+               "a collision preserves both files and both ratings")
+        try files.removeItem(at: occupied)
+
+        let moved = try await organization.move(moveSelection, to: target).destination
+        let movedBytes = try Data(contentsOf: moved)
+        let afterMove = try await restored.ratings(in: target)
+        let oldFolder = try await restored.ratings(in: source)
+        expect(moved == occupied && movedBytes == bytes && !files.fileExists(atPath: renamed.path), "move preserves the original byte content")
+        expect(afterMove[moved] == .five && oldFolder[renamed] == .unrated,
+               "move transfers the persisted rating across folders (destination \(afterMove[moved]), source \(oldFolder[renamed]))")
+        try await restored.setRating(.unrated, for: moved)
+        let cleared = try await organization.ratings(in: target)
+        expect(cleared[moved] == .unrated, "zero clears the rating across database connections")
+
+        let aliasedSource = URL(fileURLWithPath: source.path.replacingOccurrences(of: "/private/tmp/", with: "/tmp/"), isDirectory: true)
+        let aliasedPhoto = aliasedSource.appendingPathComponent(plain.lastPathComponent)
+        try await organization.setRating(.three, for: aliasedPhoto)
+        let afterAlias = try await restored.ratings(in: source)
+        expect(afterAlias[plain] == .three, "the /tmp directory alias shares ratings with /private/tmp")
+
+        try await checkFileFailures(organization, source: source, target: target, samples: samples, photo: plain, fixture: fixture)
+        try await checkDestinationRace(organization, source: source, target: target)
+        try await checkBrowserIntegration(in: fixture)
+        print("Organization tests passed")
+    }
+
+    @MainActor
+    private static func checkBrowserIntegration(in fixture: URL) async throws {
+        let source = try directory("Browser Source", in: fixture)
+        let target = try directory("Browser Destination", in: fixture)
+        for name in ["A.jpg", "B.jpg", "C.jpg"] {
+            try makeImage(source.appendingPathComponent(name), type: .jpeg, withEXIF: false)
+        }
+        let suite = "ImagePreviewOrganizationTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(true, forKey: "ImagePreviewTestMode")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = PhotoOrganization(databaseURL: nil, samples: nil)
+        let browser = Browser(defaults: defaults, samples: nil, organization: library)
+        let secondWindow = Browser(defaults: defaults, samples: nil, organization: library)
+        browser.open(source)
+        secondWindow.open(source)
+        try await waitFor { browser.photos.count == 3 && secondWindow.photos.count == 3 }
+        let photos = browser.photos
+        try await browser.setRating(.five, for: photos[0])
+        try await browser.setRating(.five, for: photos[2])
+        try await waitFor { secondWindow.rating(of: photos[0]) == .five && secondWindow.rating(of: photos[2]) == .five }
+
+        browser.setRatingFilter(.rating(.five))
+        expect(browser.photos == [photos[0], photos[2]] && browser.folderPhotoCount == 3,
+               "filtered listing leaves the complete folder count available")
+        browser.select(photos[0])
+        browser.show()
+        expect(browser.session?.photos == [photos[0], photos[2]], "the viewer starts from the filtered listing")
+        try await browser.setRating(.two, for: photos[0])
+        expect(browser.viewedPhoto == photos[0] && browser.photos == [photos[2]], "rating from the viewer preserves its series")
+        browser.closeViewer()
+        expect(browser.selected == [photos[2]] && browser.active == photos[2], "closing the viewer respects the current filter")
+
+        browser.setRatingFilter(.all)
+        secondWindow.select(photos[2])
+        browser.show()
+        let selection = try await browser.prepareLocationChange(for: photos[2])
+        try await browser.confirmLocationChange(.rename(selection), name: "C Final")
+        try await waitFor(diagnostic: "source \(browser.photos.map(\.lastPathComponent)), active \(browser.active?.lastPathComponent ?? "none"), second \(secondWindow.photos.map(\.lastPathComponent)), active \(secondWindow.active?.lastPathComponent ?? "none")") {
+            !browser.loading && secondWindow.active?.lastPathComponent == "C Final.jpg"
+        }
+        expect(browser.viewedPhoto?.lastPathComponent == "C Final.jpg" && browser.session?.index == 2,
+               "rename updates the viewer URL and preserves its slot")
+        expect(browser.active?.lastPathComponent == "C Final.jpg" && browser.selected.count == 1,
+               "the renamed file stays selected in the folder")
+        let renamed = browser.photos[2]
+        expect(browser.rating(of: renamed) == .five || !browser.hasRatingSnapshot, "rename keeps the in-window rating")
+        try await waitFor { browser.rating(of: renamed) == .five }
+
+        secondWindow.open(target)
+        try await waitFor { !secondWindow.loading && secondWindow.folderPhotoCount == 0 }
+        let moving = try await browser.prepareLocationChange(for: renamed)
+        try await browser.confirmLocationChange(.move(moving, to: target), name: "")
+        try await waitFor { browser.photos.count == 2 && secondWindow.photos.count == 1 && secondWindow.hasRatingSnapshot }
+        let arrived = secondWindow.photos[0]
+        expect(browser.session == nil && browser.folder == folderURL(source) && secondWindow.rating(of: arrived) == .five,
+               "move refreshes the source and an open destination, with the original rating")
+
+        browser.setRatingFilter(.rating(.unrated))
+        try await waitFor { browser.photos == [photos[1]] }
+        browser.open(target)
+        try await waitFor { !browser.loading && browser.photos.count == 1 }
+        expect(browser.ratingFilter == .all, "the destination has its own filter")
+        browser.historyStep(-1)
+        try await waitFor { !browser.loading && browser.photos == [photos[1]] }
+        expect(browser.ratingFilter == .rating(.unrated), "returning to a folder restores its filter")
+    }
+
+    @MainActor
+    private static func waitFor(line: UInt = #line, diagnostic: @autoclosure () -> String = "", _ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        guard predicate() else { fatalError("the browser did not reach the expected state. \(diagnostic())", line: line) }
+    }
+
+    private static func checkMetadata(photo: URL, plain: URL, bytes: Data, source: URL) async throws {
+        let metadata = await PhotoMetadata.read(photo)
+        expect(metadata?.readable == true && metadata?.fileSize == Int64(bytes.count), "image size in bytes")
+        expect(metadata?.pixelWidth == 8 && metadata?.pixelHeight == 4 && metadata?.orientation == .right, "oriented JPEG retains raw dimensions and orientation")
+        expect(metadata?.camera == "Image Preview Fixture Camera" && metadata?.lens == "Fixture 50mm", "camera and lens tags")
+        expect(metadata?.iso == 200 && abs((metadata?.exposureSeconds ?? 0) - 0.008) < 0.000001 && metadata?.aperture == 2.8,
+               "ISO, shutter speed and aperture tags")
+        expect(metadata?.capturedAt?.hasPrefix("2024-07-14 08:32:20") == true, "capture date retains local camera time")
+
+        let noExif = await PhotoMetadata.read(plain)
+        expect(noExif?.readable == true && noExif?.pixelWidth == 8 && noExif?.camera == nil && noExif?.capturedAt == nil,
+               "metadata without EXIF")
+        let corrupt = source.appendingPathComponent("Broken.jpg")
+        try Data([75, 0, 7]).write(to: corrupt)
+        let broken = await PhotoMetadata.read(corrupt)
+        expect(broken?.readable == false && broken?.fileSize == 3 && broken?.pixelWidth == nil, "unreadable image still reports the file size")
+    }
+
+    private static func checkFileFailures(
+        _ organization: PhotoOrganization, source: URL, target: URL, samples: URL, photo: URL, fixture: URL
+    ) async throws {
+        let files = FileManager.default
+        let sample = samples.appendingPathComponent("Sample.png")
+        try files.copyItem(at: photo, to: sample)
+        await rejects(.samplesReadOnly) { _ = try await organization.selectFile(sample) }
+        let selected = try await organization.selectFile(photo)
+        await rejects(.samplesReadOnly) { _ = try await organization.move(selected, to: samples) }
+
+        let link = source.appendingPathComponent("Linked.png")
+        try files.createSymbolicLink(at: link, withDestinationURL: photo)
+        await rejects(.symbolicLink) { _ = try await organization.selectFile(link) }
+        let linkedDirectory = fixture.appendingPathComponent("Linked Directory", isDirectory: true)
+        try files.createSymbolicLink(at: linkedDirectory, withDestinationURL: target)
+        await rejects(.symbolicLink) { _ = try await organization.move(selected, to: linkedDirectory) }
+        await rejects(.unavailable) {
+            _ = try await organization.move(selected, to: fixture.appendingPathComponent("Missing", isDirectory: true))
+        }
+
+        if geteuid() != 0 {
+            try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: target.path)
+            await rejects(.permission) { _ = try await organization.move(selected, to: target) }
+            try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        }
+
+        let databaseFailure = PhotoOrganization(databaseURL: photo.appendingPathComponent("Ratings.sqlite3"), samples: nil)
+        await rejects(.ratingStorage) { _ = try await databaseFailure.rename(selected, to: "Rating Failure") }
+        expect(files.fileExists(atPath: photo.path), "a rating storage failure leaves the photo where it was")
+
+        let stale = source.appendingPathComponent("Replaced.png")
+        try files.copyItem(at: photo, to: stale)
+        try await organization.setRating(.four, for: stale)
+        let staleSelection = try await organization.selectFile(stale)
+        try files.moveItem(at: stale, to: source.appendingPathComponent("Previous Image.png"))
+        try files.copyItem(at: photo, to: stale)
+        let replacementRatings = try await organization.ratings(in: source)
+        expect(replacementRatings[stale] == .unrated, "a replacement at the same path does not inherit the original rating")
+        await rejects(.changed) { _ = try await organization.rename(staleSelection, to: "Unexpected Move") }
+        expect(files.fileExists(atPath: stale.path), "a replaced source stays in place")
+        let replacement = try await organization.selectFile(stale)
+        let movedReplacement = try await organization.move(replacement, to: target).destination
+        let targetRatings = try await organization.ratings(in: target)
+        expect(targetRatings[movedReplacement] == .unrated, "moving the replacement does not transfer a stale rating")
+    }
+
+    private static func checkDestinationRace(_ organization: PhotoOrganization, source: URL, target: URL) async throws {
+        let originalBytes = Data([12, 14, 255])
+        let competitorBytes = Data([30, 45, 70])
+        for index in 0..<24 {
+            let name = "Race-\(index).jpg"
+            let photo = source.appendingPathComponent(name)
+            let destination = target.appendingPathComponent(name)
+            try originalBytes.write(to: photo)
+            let chosen = try await organization.selectFile(photo)
+            let competitor = Task.detached {
+                do {
+                    try competitorBytes.write(to: destination, options: .withoutOverwriting)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            let moved: Bool
+            do {
+                _ = try await organization.move(chosen, to: target)
+                moved = true
+            } catch PhotoOrganizationError.conflict {
+                moved = false
+            }
+            let competed = await competitor.value
+            let finalBytes = try Data(contentsOf: destination)
+            expect(moved != competed, "one operation wins the exclusive destination race")
+            expect(finalBytes == (moved ? originalBytes : competitorBytes), "the winner's bytes survive the destination race")
+            expect(FileManager.default.fileExists(atPath: photo.path) != moved, "a photo stays at its source if a race is lost")
+        }
+    }
+
+    private static func makeImage(_ url: URL, type: UTType, withEXIF: Bool) throws {
+        let bitmap = CGContext(data: nil, width: 8, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        guard let bitmap, let target = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else {
+            fatalError("fixture image could not be created")
+        }
+        bitmap.setFillColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 8, height: 4))
+        guard let image = bitmap.makeImage() else { fatalError("fixture image could not be rendered") }
+        let properties: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "Image Preview", kCGImagePropertyTIFFModel: "Fixture Camera"],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifLensModel: "Fixture 50mm",
+                kCGImagePropertyExifExposureTime: 0.008,
+                kCGImagePropertyExifFNumber: 2.8,
+                kCGImagePropertyExifISOSpeedRatings: [200],
+                kCGImagePropertyExifDateTimeOriginal: "2024:07:14 08:32:20",
+            ],
+        ]
+        CGImageDestinationAddImage(target, image, withEXIF ? properties as CFDictionary : nil)
+        expect(CGImageDestinationFinalize(target), "ImageIO writes the fixture")
+    }
+
+    private static func directory(_ name: String, in parent: URL) throws -> URL {
+        let folder = parent.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder
+    }
+
+    private static func rejects(_ expected: PhotoOrganizationError, operation: () async throws -> Void) async {
+        do {
+            try await operation()
+            fatalError("expected \(expected)")
+        } catch let error as PhotoOrganizationError {
+            expect(error == expected, "expected \(expected), got \(error)")
+        } catch {
+            fatalError("expected \(expected), got \(error)")
+        }
+    }
+
+    private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+        guard condition() else { fatalError(message) }
+    }
+}

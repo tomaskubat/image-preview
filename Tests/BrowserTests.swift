@@ -1,0 +1,183 @@
+import AppKit
+import Darwin
+
+@main
+struct BrowserTests {
+    @MainActor
+    static func main() async throws {
+        let files = FileManager.default
+        let fixture = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("image-preview-browser-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: fixture, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: fixture) }
+        let first = fixture.appendingPathComponent("First", isDirectory: true)
+        let second = fixture.appendingPathComponent("Second", isDirectory: true)
+        let missing = fixture.appendingPathComponent("Missing", isDirectory: true)
+        try files.createDirectory(at: first, withIntermediateDirectories: false)
+        try files.createDirectory(at: second, withIntermediateDirectories: false)
+        for name in ["DSC_10.jpg", "DSC_2.jpg", "DSC_1.jpg", ".hidden.jpg", "note.txt"] {
+            try Data().write(to: first.appendingPathComponent(name))
+        }
+        let subfolder = first.appendingPathComponent("subfolder", isDirectory: true)
+        try files.createDirectory(at: subfolder, withIntermediateDirectories: false)
+        try Data().write(to: subfolder.appendingPathComponent("nested.jpg"))
+        try files.createSymbolicLink(at: first.appendingPathComponent("cycle"), withDestinationURL: first)
+
+        let contents = try FolderContents.read(first)
+        expect(contents.folders.map(\.lastPathComponent) == ["subfolder"], "only physical child folders are listed")
+        expect(contents.photos.map(\.lastPathComponent) == ["DSC_1.jpg", "DSC_2.jpg", "DSC_10.jpg"], "photos are nonrecursive and naturally ordered")
+        let withHidden = try FolderContents.read(first, includeHidden: true)
+        expect(withHidden.photos.contains { $0.lastPathComponent == ".hidden.jpg" }, "hidden files can be listed")
+        let treeOnly = try FolderContents.read(first, includePhotos: false)
+        expect(treeOnly.photos.isEmpty, "expansion only lists folders")
+
+        let suite = "ImagePreviewBrowserTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let browser = Browser(defaults: defaults, samples: nil)
+        let disk = URL(fileURLWithPath: "/", isDirectory: true)
+        expect(browser.roots.first == disk, "the startup disk is immediately visible")
+        expect(browser.path(to: disk) == [disk], "the root breadcrumb is finite")
+        expect(browser.path(to: missing).map(\.path) == ["/", "/private", "/private/tmp", fixture.path, missing.path], "unavailable paths have a finite breadcrumb")
+        expect(!browser.expanded.contains(folderURL(files.homeDirectoryForCurrentUser)), "the home directory stays collapsed")
+
+        browser.open(first)
+        try await waitForListing(browser)
+        let originals = browser.photos
+        browser.select(originals[1])
+        browser.select(originals[2], modifiers: [.command])
+        browser.setAscending(false)
+        expect(browser.photos == Array(originals.reversed()), "descending order")
+        expect(browser.selected == Set(originals[1...]), "sorting keeps selected identities")
+        browser.recordScroll(first: originals[2], offset: 8)
+
+        browser.open(second)
+        try await waitForListing(browser)
+        expect(browser.photos.isEmpty && browser.folderError == nil, "empty folders are valid")
+        browser.historyStep(-1)
+        try await waitForListing(browser)
+        expect(browser.selected == Set(originals[1...]), "back restores selection")
+        expect(browser.gridRestore == GridLocation(first: originals[2], offset: 8), "back restores the first visible file and offset")
+        browser.saveState()
+
+        let reopened = Browser(defaults: defaults, samples: nil)
+        try await waitForListing(reopened)
+        expect(reopened.folder == browser.folder && reopened.selected == browser.selected, "restart restores location and selection")
+        expect(reopened.gridRestore == browser.gridRestore, "restart restores scroll")
+        expect(!reopened.showingAscending, "restart restores sort order")
+
+        for _ in 0..<20 {
+            reopened.open(first)
+            reopened.open(second)
+        }
+        try await waitForListing(reopened)
+        expect(reopened.folder == folderURL(second) && reopened.photos.isEmpty, "stale reads do not replace the current folder (\(reopened.folder?.absoluteString ?? "nil"), \(folderURL(second).absoluteString), \(reopened.photos.count) photos")
+
+        reopened.open(missing)
+        try await waitForListing(reopened)
+        expect(reopened.folderError == FolderReadError.unavailable.rawValue, "unavailable folders are distinct from empty folders")
+        reopened.open(first)
+        try await waitForListing(reopened)
+        let added = first.appendingPathComponent("DSC_11.jpg")
+        try Data().write(to: added)
+        reopened.refresh()
+        try await waitForListing(reopened)
+        expect(reopened.photos.contains { $0.path == added.path }, "refresh reads new files")
+        reopened.setShowHidden(true)
+        try await waitForListing(reopened)
+        expect(reopened.photos.contains { $0.lastPathComponent == ".hidden.jpg" }, "Show Hidden Files updates the current listing")
+
+        reopened.setShowHidden(false)
+        try await waitForListing(reopened)
+        let hiddenAncestor = fixture.appendingPathComponent(".hidden", isDirectory: true)
+        let hiddenTarget = hiddenAncestor.appendingPathComponent("Inside", isDirectory: true)
+        try files.createDirectory(at: hiddenTarget, withIntermediateDirectories: true)
+        let roots = reopened.roots
+        reopened.open(hiddenTarget)
+        try await waitForListing(reopened)
+        expect(reopened.roots == roots, "opening a folder does not add a root")
+        expect(reopened.visibleFolders.contains { $0.url == folderURL(hiddenAncestor) }, "opening a folder reveals its hidden ancestors")
+        expect(reopened.visibleFolders.contains { $0.url == folderURL(hiddenTarget) }, "the opened folder is visible in the tree")
+        reopened.open(second)
+        try await waitForListing(reopened)
+        reopened.updateVolumes(changed: hiddenAncestor)
+        expect(reopened.children.keys.allSatisfy { !$0.path.hasPrefix(hiddenAncestor.path + "/") && $0 != folderURL(hiddenAncestor) },
+               "a volume notification evicts the affected folder and all descendants")
+
+        let listings = FolderListings()
+        let cached = try await listings.read(first)?.get()
+        expect(cached?.photos.count == 4, "the initial cache read contains the current files")
+        let cacheAddition = first.appendingPathComponent("DSC_12.jpg")
+        try Data().write(to: cacheAddition)
+        let changed = try await listings.read(first)?.get()
+        expect(changed?.photos.contains { $0.path == cacheAddition.path } == true, "parent directory changes invalidate a warm listing")
+        if geteuid() != 0 {
+            let attributes = try files.attributesOfItem(atPath: first.path)
+            let permissions = attributes[.posixPermissions]
+            defer {
+                if let permissions { try? files.setAttributes([.posixPermissions: permissions], ofItemAtPath: first.path) }
+            }
+            try files.setAttributes([.posixPermissions: 0], ofItemAtPath: first.path)
+            let denied = await listings.read(first)
+            if case .failure(.permission)? = denied {
+                // A cached result must still require the directory to be readable.
+            } else {
+                fatalError("an unreadable directory must not return cached file names")
+            }
+        }
+
+        let deleted = fixture.appendingPathComponent("Deleted", isDirectory: true)
+        let remembered = deleted.appendingPathComponent("Trip", isDirectory: true)
+        try files.createDirectory(at: remembered, withIntermediateDirectories: true)
+        let leavingSuite = "ImagePreviewBrowserTests.\(UUID().uuidString)"
+        let leavingDefaults = UserDefaults(suiteName: leavingSuite)!
+        defer { leavingDefaults.removePersistentDomain(forName: leavingSuite) }
+        let leaving = Browser(defaults: leavingDefaults, samples: nil)
+        leaving.open(remembered)
+        try await waitForListing(leaving)
+        try files.removeItem(at: deleted)
+        let relaunched = Browser(defaults: leavingDefaults, samples: nil)
+        try await waitForListing(relaunched)
+        expect(relaunched.folder == folderURL(fixture) && relaunched.folderError == nil,
+               "a launch whose remembered folder was deleted starts in the nearest existing parent (\(relaunched.folder?.path ?? "nil"))")
+        expect(!relaunched.canGoBack, "the deleted folder is not left in the history")
+        relaunched.open(missing)
+        try await waitForListing(relaunched)
+        expect(relaunched.folder == folderURL(missing) && relaunched.folderError == FolderReadError.unavailable.rawValue,
+               "only the launch folder falls back to a parent")
+        expect(nearestExistingParent(of: URL(fileURLWithPath: "/Volumes/Image Preview Missing \(UUID().uuidString)/Photos")) == nil,
+               "a folder on an unmounted volume is kept for when the volume returns")
+
+        let visited = fixture.appendingPathComponent("Visited", isDirectory: true)
+        try files.createDirectory(at: visited, withIntermediateDirectories: false)
+        let openedPhoto = URL(fileURLWithPath: organizationPath(visited.appendingPathComponent("DSC_30.jpg")), isDirectory: false)
+        try Data().write(to: openedPhoto)
+        try Data().write(to: visited.appendingPathComponent("DSC_31.jpg"))
+        relaunched.open(second)
+        try await waitForListing(relaunched)
+        relaunched.showOpenedPhotos([openedPhoto])
+        let afterViewer = Browser(defaults: leavingDefaults, samples: nil)
+        try await waitForListing(afterViewer)
+        expect(afterViewer.folder == folderURL(visited),
+               "quitting while viewing a photo opened from Finder remembers that photo's folder (\(afterViewer.folder?.path ?? "nil"))")
+        expect(afterViewer.active == openedPhoto && afterViewer.selected == [openedPhoto], "the opened photo is selected after the restart")
+        relaunched.closeViewer()
+        try await waitForListing(relaunched)
+        expect(relaunched.folder == folderURL(visited) && relaunched.active == openedPhoto, "leaving the viewer still reveals the opened photo")
+
+        print("Browser tests passed")
+    }
+
+    @MainActor
+    private static func waitForListing(_ browser: Browser) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while browser.loading && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        expect(!browser.loading, "folder read completed")
+    }
+
+    private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+        guard condition() else { fatalError(message) }
+    }
+}

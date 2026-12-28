@@ -1,0 +1,66 @@
+# Ověření nativní aplikace Image Preview
+
+## Příprava
+
+1. Z kořene repozitáře spusť `make build`. Ověř, že `.build/Image Preview.app` má identifikátor `local.image-preview`.
+2. Připrav kopii ukázkových složek pro systémový dialog otevření. Vytvoř dočasný adresář příkazem `SAMPLE_TEST_ROOT=$(mktemp -d /tmp/image-preview-e2e.XXXXXX)` a spusť `rsync -a --exclude "*.md" Samples/ "$SAMPLE_TEST_ROOT/Samples/"`. Pro P1-07 přidej prázdnou složku a do jiné složky prázdný soubor `DSC_broken.jpg`.
+3. Otevři `.build/Image Preview.app` a pracuj s jejím skutečným oknem. Pro kontrolu obrazu a jmen používej vestavěné ukázky nebo dočasnou kopii. Před a po testu zkontroluj shodu kontrolních součtů použitých souborů.
+
+## Scénáře P1
+
+| ID | Postup | Očekávaný výsledek |
+|---|---|---|
+| P1-01 | Otevři aplikaci. Pokud se ukázky nenačtou samy, otevři dočasnou složku `Samples` přes ovládání pro volbu složky. Rozbal ji ve stromu a zvol `Mountains`. Vyber `DSC_4218.jpg`. | Strom je vlevo nad náhledem a mřížka vpravo obsahuje 22 fotek. Cesta ukazuje `Mountains`, výběr zvýrazní správnou položku a náhled zobrazí správnou fotku a její název. Popisky aplikace jsou anglicky. |
+| P1-02 | V `Mountains` táhni svislou hranu vlevo, vpravo a mimo její původní polohu. Potom táhni vodorovnou hranu nad náhledem nahoru a dolů. | Svislá hrana mění šířku celého levého panelu a mřížka přepočítá počet sloupců. Vodorovná hrana mění výšku náhledu proti stromu. Náhled drží poměr stran a stále ukazuje stejnou fotku. |
+| P1-03 | Dotáhni obě hrany k oběma krajům a dvakrát klikni na každou zvlášť. Opakuj ve velkém a zmenšeném okně, ideálně při 1440 × 900 a 1024 × 700 bodech. | Strom i mřížka jsou v krajních polohách dostupné a ovladače se nepřekrývají. Dvojklik obnoví příslušný výchozí rozměr. |
+| P1-04 | Změň oba rozměry. Přepni `Mountains` → `New York` → `Mountains`. Dvojklikem otevři vybraný snímek a stiskni Esc. | `New York` obsahuje 7 fotek, po návratu ukazuje `Mountains` opět 22. Rozměry panelů se zachovají při přepnutí složky i při návratu z detailu. |
+| P1-05 | V `Mountains` otevři dvojklikem `DSC_4218.jpg` a přejdi šipkou vpravo na další fotografii. Ukonči detail Esc. | Detail začne na `DSC_4218.jpg`, šipka ukáže `DSC_4219.jpg` a po návratu ji mřížka zobrazí jako aktivní. |
+| P1-06 | Otevři přes systémový dialog dočasnou složku `Coast`. Vyber fotku, otevři detail a vrať se Esc. | Strom, cesta a mřížka odrážejí zvolenou složku a viditelné jsou pouze její tři ukázkové snímky. Náhled a detail se vykreslí. |
+| P1-07 | Otevři prázdnou dočasnou složku. Poté otevři dočasnou složku s poškozeným JPEGem a zkus jej vybrat a otevřít. | Prázdná složka má srozumitelný stav bez fotek. Poškozený obrázek aplikaci nezavře a ukáže srozumitelný stav místo fotografie. |
+| P1-08 | Ověř okno ve světlém i tmavém vzhledu, pokud je daný vzhled dostupný na testovacím stroji. | Text, zvýraznění výběru a dělicí hrany jsou čitelné a obsah zůstane na svém místě. |
+
+Zapiš datum, testovanou revizi, verzi macOS, velikost okna a u každého scénáře výsledek `PASS`, `FAIL` nebo `BLOCKED`. U nálezu připiš konkrétní kroky, pozorovaný výsledek a případně snímek okna.
+
+## Regrese
+
+Pro lokální kontrolu spusť `make test`, `make build` a `open -n ".build/Image Preview.app" --args -ImagePreviewTestMode YES`. Zkontroluj, zda je aktivní správné testovací okno. Tento režim neobnovuje osobní složku a hodnocení drží v paměti. Přežití restartu se ověřuje samostatným testem s dočasnou SQLite databází. Testovací režim nijak nebrání skutečným operacím na disku. **Všechny operace se soubory prováděj pouze v izolované dočasné složce.**
+
+| Oblast | Scénář | Kontrola |
+|---|---|---|
+| Strom | Spustit bez přidávání složek, rozbalit a sbalit Users, přejít přes Samples a přes ⌘O do dočasné složky. | Viditelný systémový svazek, žádné zduplikované kořeny. Přidat JPEG do dočasné složky mimo Image Preview a obnovit přes ⌘R. |
+| Zátěž | Otevřít 10 000 obrázků, rychle scrollovat, přepnout složku a vrátit se. | Správné miniatury, návrat na předchozí řadu, žádný obsah z předchozí složky. Časy datové vrstvy změřit přes `make benchmark`. |
+| Série | Vybrat ⌘ dvě nesousední fotky a Shift rozsah pěti fotek. Otevřít prostřední dvojklikem. | Pořadí odpovídá mřížce, hranice série se nepřekročí, po Esc zůstane celý výběr. |
+| Zoom | Zkontrolovat 100 % na 1280 × 900 a 64 × 64 px, oddálit, přiblížit, posunout, Fit, Full Screen, Esc, Esc. | Měřit fyzické pixely, ne body obrazovky. Oddálení nikdy nezvětší snímek. První Esc opustí celou obrazovku, druhý detail. |
+| Hodnocení | Ohodnotit jeden ze tří JPEG, zkusit filtr pro tuto známku i nehodnocené, změnit hodnocení, vypnout filtr. | Výběr a počet v mřížce souhlasí. Hvězdičky se neprojeví v bajtech fotky. |
+| EXIF | Porovnat informace ze známé testovací fotografie s orientací 6 a EXIF proti souboru bez EXIF. | Správné rozměry, fotoaparát a expozice, žádné údaje z předchozí fotky. |
+| Soubory | Přejmenovat na existující jméno, potom na volné jméno. Přesunout do vedlejšího dočasného adresáře na stejném svazku. | Kolize ponechá oba soubory, úspěch zachová příponu, hodnocení a původní SHA-256. Ukázky v balíčku jsou chráněné. |
+| Editor | Přepnout před/po, otočit, vymezit ořez tažením, změnit posuvníky, využít Undo, Redo a zrušit. | Soubor zůstane identický. Nesprávný nebo zrušený export nesmí poškodit cílový soubor. |
+| Export | Uložit upravenou kopii do prázdné dočasné složky, ověřit přes ImageIO nebo sips a znovu otevřít v Image Preview. | Odpovídá formát, rozměry po otočení a ořezu i vizuální výsledek. Zkontrolovat kontrolní součet originálu a zda nezůstaly dočasné soubory. |
+| Kolize | Připrav postradatelný cílový soubor s ověřenou zálohou v izolované složce. Při ukládání pod stejným názvem nejdřív zvol Cancel. Zopakuj a pouze u této testovací kopie potvrď Replace, pokud jej macOS nabídne. | Editor zachová úpravy, Image Preview odmítne přepsání, SHA-256 cíle odpovídá záloze. |
+| Stejná složka | V detailu otoč snímek a exportuj jej jako JPEG do zdrojové složky. Stiskni Esc. | Mřížka obsahuje kopii i bez ruční obnovy, výběr zůstává na originálu. |
+| Přerušení | Exportuj větší upravený snímek do prázdné dočasné složky jako PNG. Během exportu stiskni Cancel Export. | Editor zůstane otevřený s úpravami, SHA-256 originálu se nezmění a po dokončení rušení zůstane složka prázdná. Pokud export doběhne před kliknutím, zaznamenej test jako neověřený. |
+
+## Poslední složka po restartu
+
+Testovací režim `-ImagePreviewTestMode` relaci neukládá, proto se restart ověřuje na izolované kopii. Po `make build` spusť `Scripts/make-qa-app.sh`. Vznikne `.build/qa/Image Preview QA.app` s identifikátorem `local.image-preview.qa` a vlastní doménou nastavení, takže relace skutečné aplikace zůstane beze změny. Kopii spouštěj bez testovacího režimu příkazem `open -n ".build/qa/Image Preview QA.app"`. Uloženou složku přečteš z klíče `BrowserWindowState` příkazem `defaults export local.image-preview.qa -`. Po testu smaž doménu přes `defaults delete local.image-preview.qa` a složku `.build/qa`.
+
+| Scénář | Kontrola |
+|---|---|
+| Běžný restart | Přepni do jiné složky, ukonči aplikaci přes ⌘Q a spusť ji znovu. Otevře se stejná složka se stejným výběrem. |
+| Zavřené okno | Přepni složku, zavři okno přes ⌘W, ukonči aplikaci a spusť ji znovu. Otevře se stejná složka. |
+| Smazaná složka | Ukonči aplikaci ve složce uvnitř dočasného adresáře a tu složku smaž. Po spuštění se otevře nejbližší existující nadřazená složka bez hlášení Couldn’t Open Folder a tlačítko Back je neaktivní. |
+| Nepřipojený disk | Ulož relaci se složkou pod `/Volumes` na disku, který není připojený. Po spuštění zůstane hlášení Couldn’t Open Folder a uložená složka se nezmění. |
+| Fotka z Finderu | Otevři přes macOS fotku z jiné složky, než je uložená, a ukonči aplikaci v detailu bez Esc. Po spuštění se otevře složka té fotky a fotka je vybraná. |
+| Fotka z Finderu a smazaná složka | Smaž uloženou složku a spusť aplikaci otevřením fotky přes macOS. Detail zůstane otevřený na té fotce. |
+
+## Otevření z Finderu
+
+Použij dočasné kopie fotografií. Před testem si zaznamenej výchozí aplikaci pro JPEG a PNG. Neměň asociace.
+
+| Scénář | Kontrola |
+|---|---|
+| Název a ikona | Finder a nabídka aplikace zobrazují Image Preview. Balíček má vlastní ikonu. |
+| Registrace | Launch Services nabízí aplikaci pro JPEG i PNG. Výchozí aplikace zůstávají stejné. |
+| Studený start | Otevři více vybraných obrázků přes macOS. Ověř jediné okno, všechny vybrané soubory a navigaci šipkami bez přimíchání dalších fotografií. |
+| Běžící aplikace | Otevři samostatný soubor a pak dvojici z různých složek. Ověř zobrazení, navigaci a návrat přes Esc. |
+| Ochrana úprav | Uprav dočasnou fotografii. Při otevření jiného obrázku přes macOS nesmí rozpracované úpravy zmizet. |

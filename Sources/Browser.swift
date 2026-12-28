@@ -1,0 +1,762 @@
+import AppKit
+import SwiftUI
+
+struct GridLocation: Codable, Equatable {
+    let first: URL
+    let offset: Double
+}
+
+@Observable @MainActor
+final class Browser {
+    var roots: [URL]
+    var children: [URL: [URL]] = [:]
+    var expanded: Set<URL> = []
+    var folder: URL?
+    var photos: [URL] = []
+    var selected: Set<URL> = []
+    var active: URL?
+    var anchor: URL?
+    private(set) var session: ViewerSession? {
+        didSet {
+            if openedPhotoFolder != openedPhotoFolder(in: oldValue) { reloadOpenedPhotoRatings() }
+        }
+    }
+    var folderError: String?
+    var loading = false
+    private(set) var showHidden: Bool
+    private(set) var gridRestore: GridLocation?
+    private(set) var gridRestoreID = 0
+    private(set) var gridRevealOnly = false
+    private(set) var photoRevision = 0
+    private(set) var ratingFilter: PhotoRatingFilter = .all
+    private(set) var ratingError: String?
+    private(set) var hasRatingSnapshot = false
+    private var folderRatings = FolderRatings()
+    private var openedPhotoRatings = FolderRatings()
+    private var allPhotos: [URL] = []
+    private var ascending: Bool
+    private var diskName = "Startup Disk"
+    private var volumeNames: [URL: String] = [:]
+    private var revealedChildren: [URL: URL] = [:]
+    private var history: [URL] = []
+    private var historyIndex = -1
+
+    @ObservationIgnored private let defaults: UserDefaults?
+    @ObservationIgnored private let organization: PhotoOrganization
+    @ObservationIgnored private let organizationOrigin = UUID()
+    @ObservationIgnored private var organizationUpdates: Task<Void, Never>?
+    @ObservationIgnored private var ratingRequestID = 0
+    @ObservationIgnored private var openedPhotoRatingRequest: Task<Void, Never>?
+    @ObservationIgnored private var ratingFilters: [URL: PhotoRatingFilter] = [:]
+    @ObservationIgnored private let listings = FolderListings()
+    @ObservationIgnored private let volumeWork = BrowserWork(name: "Image Preview volumes", concurrency: 1, qualityOfService: .utility)
+    @ObservationIgnored private let treeWork = BrowserWork(name: "Image Preview folder tree", concurrency: 2, qualityOfService: .utility)
+    @ObservationIgnored private var folderRequest: Task<Void, Never>?
+    @ObservationIgnored private var exportRefresh: Task<Void, Never>?
+    @ObservationIgnored private var volumesRequest: Task<Void, Never>?
+    @ObservationIgnored private var pendingVolumeChanges: Set<URL> = []
+    @ObservationIgnored private var childTasks: [URL: Task<Void, Never>] = [:]
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var gridLocation: GridLocation?
+    @ObservationIgnored private var lastGridClick: (photo: URL, files: Set<URL>, active: URL?, anchor: URL?)?
+    @ObservationIgnored private var memories: [URL: Selection] = [:]
+    @ObservationIgnored private var openedPhotoReveal: (folder: URL, selection: Selection)?
+    @ObservationIgnored private var photoIndices: [URL: Int] = [:]
+    @ObservationIgnored private var loadedFolder: URL?
+    @ObservationIgnored private var launchFolder: URL?
+    @ObservationIgnored private let disk = URL(fileURLWithPath: "/", isDirectory: true)
+    @ObservationIgnored private let samples: URL?
+    @ObservationIgnored private static let stateKey = "BrowserWindowState"
+
+    private struct Selection: Codable {
+        let files: Set<URL>
+        let active: URL?
+        let anchor: URL?
+        let gridLocation: GridLocation?
+
+        func replacing(_ source: URL, with destination: URL?) -> Selection {
+            func replacement(_ photo: URL) -> URL? { photo == source ? destination : photo }
+            return Selection(
+                files: Set(files.compactMap(replacement)),
+                active: active.flatMap(replacement),
+                anchor: anchor.flatMap(replacement),
+                gridLocation: gridLocation.flatMap { location in
+                    replacement(location.first).map { GridLocation(first: $0, offset: location.offset) }
+                }
+            )
+        }
+    }
+
+    private struct WindowState: Codable {
+        let folder: URL?
+        let selection: Selection?
+        let ascending: Bool
+        let showHidden: Bool
+    }
+
+    var canGoBack: Bool { historyIndex > 0 }
+    var canGoForward: Bool { historyIndex + 1 < history.count }
+    var showingAscending: Bool { ascending }
+    var viewedPhoto: URL? { session?.current }
+    var folderPhotoCount: Int { allPhotos.count }
+
+    init(
+        defaults: UserDefaults = .standard,
+        samples: URL? = Bundle.main.resourceURL?.appendingPathComponent("Samples", isDirectory: true),
+        organization: PhotoOrganization? = nil
+    ) {
+        let testMode = defaults.bool(forKey: "ImagePreviewTestMode")
+        let defaults = testMode ? nil : defaults
+        self.defaults = defaults
+        self.samples = samples.map(folderURL)
+        self.organization = organization ?? PhotoOrganization.shared(testMode: testMode)
+
+        let restored = defaults?.data(forKey: Self.stateKey).flatMap { try? JSONDecoder().decode(WindowState.self, from: $0) }
+        ascending = restored?.ascending ?? true
+        showHidden = restored?.showHidden ?? false
+        roots = [disk] + [self.samples].compactMap { $0 }
+
+        organizationUpdates = Task { [weak self, organization = self.organization, organizationOrigin] in
+            for await update in await organization.changes() where update.origin != organizationOrigin {
+                guard let self, !Task.isCancelled else { return }
+                await self.applyOrganizationChange(update.change)
+            }
+        }
+        reveal(FileManager.default.homeDirectoryForCurrentUser)
+        if let location = restored?.folder {
+            let location = folderURL(location)
+            memories[location] = restored?.selection
+            launchFolder = location
+            open(location)
+        } else if let samples = self.samples {
+            open(samples.appendingPathComponent("Mountains", isDirectory: true))
+        }
+        updateVolumes()
+    }
+
+    deinit {
+        organizationUpdates?.cancel()
+        openedPhotoRatingRequest?.cancel()
+    }
+
+    func folderName(_ url: URL) -> String {
+        if url == disk { return diskName }
+        return volumeNames[url] ?? url.lastPathComponent
+    }
+
+    var visibleFolders: [(url: URL, depth: Int)] {
+        let rootSet = Set(roots)
+        var result: [(url: URL, depth: Int)] = []
+        func append(_ url: URL, depth: Int) {
+            result.append((url, depth))
+            guard expanded.contains(url) else { return }
+            for child in treeChildren(of: url) where !rootSet.contains(child) {
+                append(child, depth: depth + 1)
+            }
+        }
+        for root in roots { append(root, depth: 0) }
+        return result
+    }
+
+    func canExpand(_ url: URL) -> Bool {
+        children[url]?.isEmpty != true || revealedChildren[url] != nil
+    }
+
+    private func treeChildren(of url: URL) -> [URL] {
+        let folders = children[url] ?? []
+        guard let revealed = revealedChildren[url], !folders.contains(revealed) else { return folders }
+        return (folders + [revealed]).sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+    }
+
+    func path(to directory: URL) -> [URL] {
+        let components = folderURL(directory).pathComponents
+        var path: [URL] = []
+        for end in components.indices.reversed() {
+            let component = URL(fileURLWithPath: NSString.path(withComponents: Array(components[...end])), isDirectory: true)
+            path.append(component)
+            if roots.contains(component) { break }
+        }
+        return path.reversed()
+    }
+
+    func toggle(_ url: URL) {
+        if expanded.remove(url) != nil {
+            for key in Array(childTasks.keys) where path(to: key).contains(url) {
+                childTasks.removeValue(forKey: key)?.cancel()
+            }
+        } else {
+            expanded.insert(url)
+            for item in visibleFolders where expanded.contains(item.url) { loadChildren(item.url) }
+        }
+    }
+
+    private func reveal(_ directory: URL) {
+        for parent in path(to: folderURL(directory)).dropLast() {
+            expanded.insert(parent)
+            loadChildren(parent)
+        }
+    }
+
+    private func loadChildren(_ url: URL) {
+        guard children[url] == nil, childTasks[url] == nil else { return }
+        let includeHidden = showHidden
+        childTasks[url] = Task { [weak self, treeWork] in
+            let folders = await treeWork.run { isCancelled in
+                (try? FolderContents.read(url, includeHidden: includeHidden, includePhotos: false, isCancelled: isCancelled))?.folders
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.childTasks.removeValue(forKey: url)
+            if let folders {
+                self.children[url] = folders
+                guard self.expanded.contains(url) else { return }
+                for child in folders where self.expanded.contains(child) && !self.roots.contains(child) {
+                    self.loadChildren(child)
+                }
+            }
+        }
+    }
+
+    private func invalidateVolume(_ url: URL) {
+        let prefix = url.path.hasSuffix("/") ? url.path : url.path + "/"
+        func belongsToVolume(_ item: URL) -> Bool {
+            item == url || item.path.hasPrefix(prefix)
+        }
+        listings.invalidate(under: url)
+        for key in Array(children.keys) where belongsToVolume(key) {
+            children.removeValue(forKey: key)
+        }
+        for key in Array(childTasks.keys) where belongsToVolume(key) {
+            childTasks.removeValue(forKey: key)?.cancel()
+        }
+        if let folder, belongsToVolume(folder) {
+            folderRequest?.cancel()
+            revealedChildren.removeAll()
+        }
+    }
+
+    func updateVolumes(changed notificationURL: URL? = nil) {
+        if let notificationURL {
+            let url = folderURL(notificationURL)
+            pendingVolumeChanges.insert(url)
+            invalidateVolume(url)
+        }
+        volumesRequest?.cancel()
+        volumesRequest = Task { [weak self, volumeWork] in
+            let volumes = await volumeWork.run { _ in
+                let keys: [URLResourceKey] = [.volumeNameKey]
+                let disk = URL(fileURLWithPath: "/", isDirectory: true)
+                let name = (try? disk.resourceValues(forKeys: Set(keys)))?.volumeName
+                let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+                let entries = urls.compactMap { url -> (URL, String)? in
+                    let canonical = folderURL(url)
+                    guard canonical != disk else { return nil }
+                    return (canonical, (try? url.resourceValues(forKeys: Set(keys)))?.volumeName ?? url.lastPathComponent)
+                }
+                return (name, entries.sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending })
+            }
+            guard !Task.isCancelled, let self, let volumes else { return }
+            self.diskName = volumes.0 ?? "Startup Disk"
+            let previous = Set(self.volumeNames.keys)
+            self.volumeNames = Dictionary(volumes.1, uniquingKeysWith: { first, _ in first })
+            self.roots = [self.disk] + self.volumeNames.keys.sorted {
+                self.folderName($0).localizedStandardCompare(self.folderName($1)) == .orderedAscending
+            }.filter { $0 != self.samples } + [self.samples].compactMap { $0 }
+            let changedVolumes = previous.symmetricDifference(self.volumeNames.keys).union(self.pendingVolumeChanges)
+            self.pendingVolumeChanges.removeAll()
+            for volume in changedVolumes { self.invalidateVolume(volume) }
+            if !changedVolumes.isEmpty {
+                let mountDirectory = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+                self.childTasks.removeValue(forKey: mountDirectory)?.cancel()
+                self.children.removeValue(forKey: mountDirectory)
+                if self.expanded.contains(mountDirectory) { self.loadChildren(mountDirectory) }
+            }
+            for root in self.roots where changedVolumes.contains(root) && self.expanded.contains(root) {
+                self.loadChildren(root)
+            }
+            if let folder = self.folder,
+               changedVolumes.contains(where: { folder == $0 || folder.path.hasPrefix($0.path + "/") }) {
+                self.refresh()
+            }
+        }
+    }
+
+    func setShowHidden(_ value: Bool) {
+        guard value != showHidden else { return }
+        showHidden = value
+        for task in childTasks.values { task.cancel() }
+        childTasks.removeAll()
+        children.removeAll()
+        for directory in roots where expanded.contains(directory) { loadChildren(directory) }
+        refresh()
+        saveState()
+    }
+
+    func openSamples() {
+        guard let samples else { return }
+        open(samples.appendingPathComponent("Mountains", isDirectory: true))
+    }
+
+    func refresh() {
+        guard let folder else { return }
+        if expanded.contains(folder) {
+            childTasks.removeValue(forKey: folder)?.cancel()
+            children.removeValue(forKey: folder)
+        }
+        open(folder, record: false, force: true, keepViewer: session?.isExternal == true)
+    }
+
+    func didExportCopy(_ copy: URL) {
+        let destination = folderURL(copy.deletingLastPathComponent())
+        listings.invalidate(under: destination)
+        guard let folder,
+              organizationPath(folder.resolvingSymlinksInPath()) == organizationPath(destination.resolvingSymlinksInPath()) else { return }
+
+        exportRefresh?.cancel()
+        let includeHidden = showHidden
+        let currentRequest = folderRequest
+        exportRefresh = Task { [weak self, listings] in
+            await currentRequest?.value
+            guard !Task.isCancelled else { return }
+            let result = await listings.read(folder, includeHidden: includeHidden, force: true)
+            guard !Task.isCancelled, let self, self.loadedFolder == folder,
+                  case let .success(contents) = result else { return }
+            let selection = self.currentSelection
+            self.children[folder] = contents.folders
+            self.allPhotos = self.ascending ? contents.photos : contents.photos.reversed()
+            let matching = self.filteredPhotos
+            guard matching != self.photos else { return }
+            self.lastGridClick = nil
+            self.replacePhotos(matching)
+            self.restoreSelection(selection)
+            self.saveState()
+        }
+    }
+
+    func open(_ directory: URL, record: Bool = true, force: Bool = false, keepViewer: Bool = false) {
+        let url = folderURL(directory)
+        if folder == url, record { return }
+        if openedPhotoReveal?.folder != url { openedPhotoReveal = nil }
+        if launchFolder != url { launchFolder = nil }
+        rememberSelection()
+        if record {
+            history = Array(history.prefix(historyIndex + 1)) + [url]
+            historyIndex = history.count - 1
+        }
+        folderRequest?.cancel()
+        exportRefresh?.cancel()
+        reveal(url)
+        revealedChildren.removeAll()
+        folder = url
+        loadedFolder = nil
+        loading = true
+        folderError = nil
+        allPhotos = []
+        folderRatings = FolderRatings()
+        ratingFilter = ratingFilters[url] ?? .all
+        ratingError = nil
+        hasRatingSnapshot = false
+        ratingRequestID += 1
+        photos = []
+        photoIndices.removeAll()
+        selected = []
+        active = nil
+        anchor = nil
+        gridLocation = nil
+        gridRestore = nil
+        lastGridClick = nil
+        if !keepViewer { session = nil }
+        photoRevision += 1
+        let includeHidden = showHidden
+        folderRequest = Task { [weak self, listings] in
+            let result = await listings.read(url, includeHidden: includeHidden, force: force)
+            guard !Task.isCancelled, let self, let result else { return }
+            let atLaunch = self.launchFolder == url
+            self.launchFolder = nil
+            switch result {
+            case let .success(contents):
+                let needsRatingsForListing = self.ratingFilter != .all
+                if needsRatingsForListing {
+                    while self.ratingFilter != .all && !self.hasRatingSnapshot {
+                        await self.reloadRatings(for: url)
+                        guard !Task.isCancelled else { return }
+                    }
+                }
+                self.children[url] = contents.folders
+                let path = self.path(to: url)
+                self.revealedChildren = Dictionary(uniqueKeysWithValues: zip(path, path.dropFirst()))
+                self.loadedFolder = url
+                self.allPhotos = self.ascending ? contents.photos : contents.photos.reversed()
+                let reveal = self.openedPhotoReveal?.selection
+                self.openedPhotoReveal = nil
+                if let reveal {
+                    _ = self.clearRatingFilterHiding(reveal.files, in: url)
+                }
+                self.replacePhotos(self.filteredPhotos)
+                self.restoreSelection(reveal ?? self.memories[url])
+                self.loading = false
+                self.saveState()
+                if !self.hasRatingSnapshot { await self.reloadRatings(for: url) }
+            case let .failure(error):
+                // The remembered folder was deleted or moved: start in the nearest folder that is left.
+                if atLaunch, error == .unavailable,
+                   let parent = await self.treeWork.run({ _ in nearestExistingParent(of: url) }) {
+                    guard !Task.isCancelled, self.folder == url else { return }
+                    self.history = []
+                    self.historyIndex = -1
+                    self.open(parent, keepViewer: self.session?.isExternal == true)
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self.openedPhotoReveal = nil
+                self.children.removeValue(forKey: url)
+                self.childTasks.removeValue(forKey: url)?.cancel()
+                self.folderError = error.rawValue
+                self.loading = false
+                self.saveState()
+            }
+        }
+    }
+
+    private func replacePhotos(_ photos: [URL]) {
+        self.photos = photos
+        photoIndices = Dictionary(photos.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func position(of url: URL) -> Int? { photoIndices[url] }
+
+    func rating(of photo: URL) -> PhotoRating {
+        if session?.isExternal == true, viewedPhoto == photo { return openedPhotoRatings[photo] }
+        return folderRatings[photo]
+    }
+
+    private var openedPhotoFolder: URL? { openedPhotoFolder(in: session) }
+
+    private func openedPhotoFolder(in session: ViewerSession?) -> URL? {
+        guard let session, session.isExternal else { return nil }
+        return folderURL(session.current.deletingLastPathComponent())
+    }
+
+    private func reloadOpenedPhotoRatings() {
+        openedPhotoRatingRequest?.cancel()
+        openedPhotoRatings = FolderRatings()
+        guard let folder = openedPhotoFolder else { return }
+        openedPhotoRatingRequest = Task { [weak self, organization] in
+            let ratings = try? await organization.ratings(in: folder)
+            guard !Task.isCancelled else { return }
+            self?.openedPhotoRatings = ratings ?? FolderRatings()
+        }
+    }
+
+    func setRatingFilter(_ filter: PhotoRatingFilter) {
+        guard let folder, filter != ratingFilter else { return }
+        ratingFilters[folder] = filter == .all ? nil : filter
+        ratingFilter = filter
+        if filter == .all || hasRatingSnapshot { applyRatingFilter() }
+    }
+
+    func setRating(_ rating: PhotoRating, for photo: URL) async throws {
+        try await organization.setRating(rating, for: photo, origin: organizationOrigin)
+        await applyOrganizationChange(.rating(photo))
+    }
+
+    func canChangeLocation(of photo: URL) -> Bool {
+        guard photo == viewedPhoto || (session == nil && selected == [photo]) else { return false }
+        guard let samples else { return true }
+        let samplePath = organizationPath(samples).lowercased() + "/"
+        return !organizationPath(photo).lowercased().hasPrefix(samplePath)
+    }
+
+    func prepareLocationChange(for photo: URL) async throws -> PhotoFileSelection {
+        try await organization.selectFile(photo)
+    }
+
+    func confirmLocationChange(_ prompt: PhotoFilePrompt, name: String) async throws {
+        let change: PhotoLocationChange
+        switch prompt {
+        case let .rename(photo):
+            change = try await organization.rename(photo, to: name, origin: organizationOrigin)
+        case let .move(photo, destination):
+            change = try await organization.move(photo, to: destination, origin: organizationOrigin)
+        }
+        await applyOrganizationChange(.location(change))
+    }
+
+    private func reloadRatings(for folder: URL) async {
+        ratingRequestID += 1
+        let id = ratingRequestID
+        let ratings = try? await organization.ratings(in: folder)
+        guard !Task.isCancelled, id == ratingRequestID, self.folder == folder else { return }
+        folderRatings = ratings ?? FolderRatings()
+        ratingError = ratings == nil ? PhotoOrganizationError.ratingStorage.errorDescription : nil
+        hasRatingSnapshot = true
+        if loadedFolder == folder, ratingFilter != .all { applyRatingFilter() }
+    }
+
+    private func applyRatingFilter() {
+        let matching = filteredPhotos
+        guard matching != photos else { return }
+        let memory = photos.isEmpty ? nil : currentSelection
+        lastGridClick = nil
+        replacePhotos(matching)
+        restoreSelection(memory)
+        saveState()
+    }
+
+    private var filteredPhotos: [URL] {
+        guard hasRatingSnapshot, ratingError == nil else { return allPhotos }
+        return ratingFilter.apply(to: allPhotos, ratings: folderRatings)
+    }
+
+    private func clearRatingFilterHiding(_ selection: Set<URL>, in directory: URL) -> Bool {
+        guard case let .rating(rating) = ratingFilter,
+              allPhotos.contains(where: { selection.contains($0) && (ratingError != nil || folderRatings[$0] != rating) })
+        else { return false }
+        ratingFilters.removeValue(forKey: directory)
+        ratingFilter = .all
+        return true
+    }
+
+    private func applyOrganizationChange(_ change: PhotoOrganizationChange) async {
+        switch change {
+        case let .rating(photo):
+            let photoFolder = organizationPath(photo.deletingLastPathComponent())
+            if openedPhotoFolder.map(organizationPath) == photoFolder { reloadOpenedPhotoRatings() }
+            guard let folder, organizationPath(folder) == photoFolder else { return }
+            await reloadRatings(for: folder)
+        case let .location(change):
+            applyLocationChange(change)
+        }
+    }
+
+    private func applyLocationChange(_ change: PhotoLocationChange) {
+        let sourceFolder = folderURL(change.source.deletingLastPathComponent())
+        let destinationFolder = folderURL(change.destination.deletingLastPathComponent())
+        let sourcePath = organizationPath(sourceFolder)
+        let destinationPath = organizationPath(destinationFolder)
+        let isRename = sourcePath == destinationPath
+        listings.invalidate(under: sourceFolder)
+        if !isRename { listings.invalidate(under: destinationFolder) }
+        // Foundation can standardize a folder to /tmp while listing its photos under /private/tmp.
+        let oldPhoto = URL(fileURLWithPath: organizationPath(change.source), isDirectory: false)
+        let newPhoto = URL(fileURLWithPath: organizationPath(change.destination), isDirectory: false)
+
+        if session?.isExternal == true {
+            let previousFolder = openedPhotoFolder
+            session?.relocate(oldPhoto, to: newPhoto)
+            if let previousFolder, previousFolder == openedPhotoFolder,
+               [sourcePath, destinationPath].contains(organizationPath(previousFolder)) {
+                reloadOpenedPhotoRatings()
+            }
+        }
+        guard let folder else { return }
+        let currentPath = organizationPath(folder)
+        if currentPath == sourcePath, !isRename, viewedPhoto == oldPhoto { closeViewer() }
+        rememberSelection()
+        for directory in Array(memories.keys) where organizationPath(directory) == sourcePath {
+            guard let memory = memories[directory] else { continue }
+            memories[directory] = memory.replacing(oldPhoto, with: isRename ? newPhoto : nil)
+        }
+        guard currentPath == sourcePath || currentPath == destinationPath else { return }
+
+        var viewer = session
+        if isRename, viewer?.isExternal == false { viewer?.relocate(oldPhoto, to: newPhoto) }
+        loadedFolder = nil
+        open(folder, record: false, force: true)
+        session = viewer
+    }
+
+    private func restoreSelection(_ memory: Selection?) {
+        selected = (memory?.files ?? []).filter { photoIndices[$0] != nil }
+        active = memory?.active.flatMap { selected.contains($0) ? $0 : nil } ?? photos.first { selected.contains($0) } ?? photos.first
+        if memory?.files.isEmpty == true, memory?.active == nil {
+            active = nil
+        } else if selected.isEmpty, let active {
+            selected = [active]
+        }
+        anchor = memory?.anchor.flatMap { photoIndices[$0] != nil ? $0 : nil } ?? active
+        let location = memory?.gridLocation.flatMap { photoIndices[$0.first] != nil ? $0 : nil }
+        restoreGrid(location ?? active.map { GridLocation(first: $0, offset: 0) })
+    }
+
+    private func restoreGrid(_ location: GridLocation?, revealOnly: Bool = false) {
+        gridLocation = location
+        gridRestore = location
+        gridRevealOnly = revealOnly
+        gridRestoreID += 1
+    }
+
+    var scrollTarget: URL? {
+        get { gridRestore?.first }
+        set { restoreGrid(newValue.map { GridLocation(first: $0, offset: 0) }, revealOnly: true) }
+    }
+
+    func recordScroll(first: URL, offset: Double) {
+        guard loadedFolder == folder, photoIndices[first] != nil else { return }
+        let location = GridLocation(first: first, offset: offset)
+        guard location != gridLocation else { return }
+        gridLocation = location
+        scheduleSave()
+    }
+
+    private func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            self?.saveState()
+        }
+    }
+
+    private func rememberSelection() {
+        guard let folder, loadedFolder == folder else { return }
+        memories[folder] = currentSelection
+    }
+
+    private var currentSelection: Selection {
+        Selection(files: selected, active: active, anchor: anchor, gridLocation: gridLocation)
+    }
+
+    func saveState() {
+        guard let defaults else { return }
+        rememberSelection()
+        // A photo opened from Finder is where the user is, so the next launch starts in its folder.
+        let opened = session.flatMap { $0.isExternal ? openedPhotoLocation($0.current, selected: $0.returningSelection) : nil }
+        let state = WindowState(
+            folder: opened?.folder ?? folder, selection: opened?.selection ?? folder.flatMap { memories[$0] },
+            ascending: ascending, showHidden: showHidden
+        )
+        if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: Self.stateKey) }
+    }
+
+    func historyStep(_ delta: Int) {
+        let destination = historyIndex + delta
+        guard history.indices.contains(destination) else { return }
+        historyIndex = destination
+        open(history[destination], record: false)
+    }
+
+    func setAscending(_ value: Bool) {
+        guard value != ascending else { return }
+        ascending = value
+        allPhotos.reverse()
+        replacePhotos(photos.reversed())
+        scrollTarget = active
+        saveState()
+    }
+
+    func select(_ url: URL, modifiers: NSEvent.ModifierFlags = []) {
+        guard let end = photoIndices[url] else { return }
+        lastGridClick = nil
+        if modifiers.contains(.shift), let anchor, let start = photoIndices[anchor] {
+            selected = Set(photos[min(start, end)...max(start, end)])
+            active = url
+        } else if modifiers.contains(.command) {
+            if selected.remove(url) != nil {
+                if active == url { active = photos.first { selected.contains($0) } }
+            } else {
+                active = url
+                selected.insert(url)
+            }
+            anchor = active
+        } else {
+            selected = [url]
+            active = url
+            anchor = url
+        }
+        scheduleSave()
+    }
+
+    func clickPhoto(_ url: URL, count: Int, modifiers: NSEvent.ModifierFlags) {
+        guard photoIndices[url] != nil, session == nil else { return }
+        if count == 2 {
+            if let click = lastGridClick, click.photo == url {
+                selected = click.files
+                active = click.active
+                anchor = click.anchor
+            }
+            lastGridClick = nil
+            show(url)
+        } else if count == 1 {
+            let beforeClick = (url, selected, active, anchor)
+            select(url, modifiers: modifiers)
+            lastGridClick = beforeClick
+        }
+    }
+
+    func moveSelection(_ delta: Int, modifiers: NSEvent.ModifierFlags) {
+        if let active, let position = photoIndices[active] {
+            let target = position + delta
+            guard photos.indices.contains(target) else { return }
+            select(photos[target], modifiers: modifiers)
+        } else if let first = photos.first {
+            select(first)
+        }
+        scrollTarget = active
+    }
+
+    func show(_ photo: URL? = nil) {
+        guard session == nil, let photo = photo ?? active else { return }
+        lastGridClick = nil
+        session = ViewerSession(orderedPhotos: photos, selection: selected, opening: photo)
+    }
+
+    func showOpenedPhotos(_ photos: [URL]) {
+        let photos = photos.map { URL(fileURLWithPath: organizationPath($0), isDirectory: false) }
+        guard let opened = ViewerSession(openedPhotos: photos) else { return }
+        lastGridClick = nil
+        session = opened
+        photoRevision += 1
+        saveState()
+    }
+
+    func moveViewer(_ delta: Int) {
+        session?.move(by: delta)
+        if session?.isExternal == true { scheduleSave() }
+    }
+
+    func closeViewer() {
+        guard let session else { return }
+        let photo = session.current
+        self.session = nil
+        if session.isExternal {
+            revealOpenedPhoto(photo, selected: session.returningSelection)
+            return
+        }
+        if loading, let folder {
+            memories[folder] = Selection(files: session.returningSelection, active: photo, anchor: anchor,
+                                         gridLocation: GridLocation(first: photo, offset: 0))
+            return
+        }
+        selected = session.returningSelection.filter { photoIndices[$0] != nil }
+        active = photoIndices[photo] != nil ? photo : photos.first { selected.contains($0) } ?? photos.first
+        if let active, selected.isEmpty { selected.insert(active) }
+        if selected.count <= 1 || anchor.flatMap({ photoIndices[$0] }) == nil { anchor = active }
+        scrollTarget = active
+        saveState()
+    }
+
+    private func openedPhotoLocation(_ photo: URL, selected: Set<URL>) -> (folder: URL, selection: Selection) {
+        let parent = folderURL(photo.deletingLastPathComponent())
+        let path = organizationPath(parent)
+        let directory = folder.flatMap { organizationPath($0) == path ? $0 : nil } ?? parent
+        let selection = Selection(
+            files: selected.filter { organizationPath($0.deletingLastPathComponent()) == path },
+            active: photo, anchor: photo, gridLocation: GridLocation(first: photo, offset: 0)
+        )
+        return (directory, selection)
+    }
+
+    private func revealOpenedPhoto(_ photo: URL, selected: Set<URL>) {
+        let (directory, selection) = openedPhotoLocation(photo, selected: selected)
+        if loadedFolder == directory, ratingFilter == .all || hasRatingSnapshot, selection.files.isSubset(of: allPhotos) {
+            if clearRatingFilterHiding(selection.files, in: directory) { replacePhotos(allPhotos) }
+            restoreSelection(selection)
+            saveState()
+        } else {
+            openedPhotoReveal = (directory, selection)
+            open(directory, record: folder != directory, force: folder == directory)
+        }
+    }
+}
