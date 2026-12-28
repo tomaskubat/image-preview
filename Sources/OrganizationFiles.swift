@@ -4,6 +4,7 @@ import Foundation
 enum PhotoOrganizationError: LocalizedError, Sendable {
     case invalidName, unchangedName, sameFolder, conflict, unavailable, changed, symbolicLink
     case permission, samplesReadOnly, differentVolume, unsupportedVolume, fileOperation, ratingStorage, ratingCouldNotFollow
+    case livePhotoVideo
 
     var errorDescription: String? {
         switch self {
@@ -21,6 +22,7 @@ enum PhotoOrganizationError: LocalizedError, Sendable {
         case .fileOperation: "Image Preview couldn’t change the photo’s location."
         case .ratingStorage: "Image Preview couldn’t access its rating library."
         case .ratingCouldNotFollow: "The photo moved, but Image Preview couldn’t transfer its rating."
+        case .livePhotoVideo: "The video of this Live Photo couldn’t follow, so the photo was left where it was."
         }
     }
 

@@ -565,6 +565,22 @@ final class PhotoImages: @unchecked Sendable {
         waiters.forEach { $0.continuation.resume(returning: image) }
     }
 
+    /// A camera RAW file takes far longer to develop than a JPEG takes to decode, and it carries a JPEG preview
+    /// from the camera. A grid thumbnail is drawn from that preview when it is large enough for the cell.
+    /// The viewer always develops the RAW data.
+    private func embeddedPreview(of source: CGImageSource, pixelLimit: Int, thumbnail: Bool) -> CGImage? {
+        guard thumbnail, let type = CGImageSourceGetType(source).flatMap({ UTType($0 as String) }), type.conforms(to: .rawImage),
+              let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
+                  kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary),
+              max(preview.width, preview.height) * 4 >= pixelLimit * 3
+        else { return nil }
+        return preview
+    }
+
     private func render(_ url: URL, maxPixels: Int?, version: String, cache: NSCache<NSString, Entry>) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [
             kCGImageSourceShouldCache: false,
@@ -580,12 +596,13 @@ final class PhotoImages: @unchecked Sendable {
             share(storedKey, as: key, in: cache)
             return entry.image
         }
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
-            kCGImageSourceShouldCacheImmediately: true,
-        ] as CFDictionary) else { return nil }
+        guard let image = embeddedPreview(of: source, pixelLimit: pixelLimit, thumbnail: cache === thumbnailCache)
+            ?? CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
+                kCGImageSourceShouldCacheImmediately: true,
+            ] as CFDictionary) else { return nil }
         let cost = image.bytesPerRow * image.height
         if cost <= (cache === frameCache ? largestFrame : cache.totalCostLimit) {
             cache.setObject(Entry(image: image, version: version), forKey: storedKey as NSString, cost: cost)

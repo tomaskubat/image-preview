@@ -158,6 +158,8 @@ struct BrowserWindow: View {
     /// A command chosen in a sheet. It starts once the sheet is gone, so its result is never shown over the sheet.
     @State private var pendingWork: PendingWork?
     @State private var pendingMove: PendingMove?
+    /// The Live Photo whose video plays in the viewer.
+    @State private var livePlayback: LivePlayback?
     @State private var confirmingLocation: (prompt: PhotoFilePrompt, name: String)?
     @State private var locationBusy = false
     @State private var pendingTrash: [URL] = []
@@ -186,6 +188,8 @@ struct BrowserWindow: View {
                     PhotoViewer(
                         session: session, revision: browser.photoRevision, move: browser.moveViewer, close: browser.closeViewer,
                         organizationControls: viewerOrganizationControls(session.current),
+                        liveVideo: livePlayback?.photo == session.current ? livePlayback?.video : nil,
+                        liveFinished: { livePlayback = nil },
                         remembered: { PhotoImages.shared.cachedFrame($0, maxPixels: $1) }
                     ) { url, request in
                         switch request {
@@ -249,6 +253,7 @@ struct BrowserWindow: View {
             EditCommandScope(browser: browser, canPresent: canPresentPhotoSheet, actions: actions)
         }
         .overlay(alignment: .bottom) { FileProgressBanner(files: files) }
+        .onChange(of: browser.viewedPhoto) { _, _ in livePlayback = nil }
         .onChange(of: undoManager, initial: true) { _, manager in
             files.browser = browser
             files.undoManager = manager
@@ -309,7 +314,10 @@ struct BrowserWindow: View {
             Button("Move to Trash", role: .destructive) { trash(pendingTrash) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Undo or Finder can put \(pendingTrash.count == 1 ? "it" : "them") back from the Trash.")
+            // A Live Photo is two files, and both go.
+            let live = pendingTrash.contains { LivePhotoBadges.shared.known($0) == true }
+            Text("Undo or Finder can put \(pendingTrash.count == 1 ? "it" : "them") back from the Trash."
+                 + (live ? " The video of a Live Photo goes with its photo." : ""))
         }
         .confirmationDialog(
             "Move \(pendingMove?.photos.count ?? 0) photos to “\(pendingMove.map { browser.folderName($0.folder) } ?? "")”?",
@@ -488,6 +496,9 @@ struct BrowserWindow: View {
 
     private func viewerOrganizationControls(_ photo: URL) -> some View {
         HStack(spacing: 10) {
+            LivePhotoButton(photo: photo, isPlaying: livePlayback?.photo == photo) { video in
+                livePlayback = livePlayback == nil ? LivePlayback(photo: photo, video: video) : nil
+            }
             PhotoRatingControl(browser: browser, photo: photo, actions: actions)
             EditPhotoButton(browser: browser, photo: photo, canPresent: canPresentPhotoSheet, actions: actions)
                 .labelStyle(.iconOnly)
@@ -907,6 +918,12 @@ private struct PhotoThumbnail: View, Equatable {
                 .overlay(alignment: .topTrailing) {
                     PhotoRatingBadge(rating: rating).padding(5)
                 }
+                .overlay(alignment: .topLeading) {
+                    // Only a HEIC or JPEG can be the still of a Live Photo, so other cells ask nothing.
+                    if LivePhoto.mayBeLive(url) {
+                        LivePhotoBadge(photo: url, revision: browser.photoRevision).padding(5)
+                    }
+                }
             Text(url.lastPathComponent)
                 .font(.caption)
                 .lineLimit(1)
@@ -1302,6 +1319,12 @@ private enum PhotoSheet: Identifiable {
 /// A command a sheet handed to the window, to start when the sheet has closed.
 private struct PendingWork {
     let start: () -> Void
+}
+
+/// A Live Photo and the video that plays over it.
+private struct LivePlayback {
+    let photo: URL
+    let video: URL
 }
 
 /// Photos dropped on a folder, waiting for the user's confirmation.

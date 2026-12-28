@@ -206,6 +206,63 @@ struct EditEngineTests {
         undo.undo()
         try await settle()
         try expect(names(elsewhere) == ["IMG 1.png"] && names() == original, "Undo removes only the exported copies")
+
+        // A Live Photo is a still and a video of the same name. The still carries the pair's identifier.
+        let liveFile = album.appendingPathComponent("LIVE_1.jpg")
+        try write(image, as: .jpeg, to: liveFile, properties: [kCGImagePropertyMakerAppleDictionary: ["17": "0F5A-PAIR"]])
+        try Data("video".utf8).write(to: album.appendingPathComponent("LIVE_1.MOV"))
+        // A clip that only shares its name with a plain photo is not part of one.
+        try Data("clip".utf8).write(to: album.appendingPathComponent("IMG 4.mov"))
+        try expect(LivePhoto.video(of: liveFile)?.lastPathComponent == "LIVE_1.MOV", "a still with the pair identifier finds its video")
+        try expect(LivePhoto.video(of: photos[3]) == nil && LivePhoto.video(of: photos[2]) == nil, "a same-named clip does not make a Live Photo")
+        let liveBadge = await LivePhotoBadges.shared.isLive(liveFile)
+        let plainBadge = await LivePhotoBadges.shared.isLive(photos[3])
+        try expect(liveBadge && !plainBadge, "only the Live Photo gets the badge")
+        browser.filesChanged(in: [album])
+        try await waitForBrowser { !browser.loading && browser.photos.count == 5 }
+        // The grid's own spelling of the path, which is the one its commands take.
+        guard let live = browser.photos.first(where: { $0.lastPathComponent == "LIVE_1.jpg" }) else { throw EditEngineError.encodingFailed }
+        let withLive = original + ["IMG 4.mov", "LIVE_1.MOV", "LIVE_1.jpg"]
+
+        actions.trash([live, photos[3]])
+        try await settle()
+        try expect(names() == ["IMG 1.jpg", "IMG 2.jpg", "IMG 3.jpg", "IMG 4.mov"], "the video goes to the Trash with its photo, the clip stays: \(names())")
+        undo.undo()
+        try await settle()
+        try expect(names() == withLive.sorted(), "Undo puts the photo and its video back: \(names())")
+        try await waitForBrowser { browser.photos.count == 5 }
+
+        actions.rename(live, to: "Party")
+        try await settle()
+        try expect(names().contains("Party.jpg") && names().contains("Party.MOV") && !names().contains("LIVE_1.MOV"), "the video is renamed with its photo: \(names())")
+        undo.undo()
+        try await settle()
+        try expect(names() == withLive.sorted(), "Undo gives both their names back: \(names())")
+        try await waitForBrowser { browser.photos.contains(live) }
+
+        actions.move([live], to: elsewhere)
+        try await settle()
+        try expect(names(elsewhere) == ["IMG 1.png", "LIVE_1.MOV", "LIVE_1.jpg"], "the video moves with its photo: \(names(elsewhere))")
+        undo.undo()
+        try await settle()
+        try expect(names() == withLive.sorted() && names(elsewhere) == ["IMG 1.png"], "Undo moves both back")
+        try await waitForBrowser { browser.photos.contains(live) }
+
+        actions.duplicate([live])
+        try await settle()
+        try expect(names().contains("LIVE_1 copy.jpg") && names().contains("LIVE_1 copy.MOV"), "Duplicate copies the video too: \(names())")
+        undo.undo()
+        try await settle()
+        try expect(names() == withLive.sorted(), "Undo removes both copies: \(names())")
+        try await waitForBrowser { browser.photos.contains(live) && browser.photos.count == 5 }
+
+        // A video that cannot follow keeps the photo where it was.
+        try Data("taken".utf8).write(to: elsewhere.appendingPathComponent("LIVE_1.MOV"))
+        actions.move([live], to: elsewhere)
+        try await settle()
+        guard case .failure? = actions.notice else { throw EditEngineError.encodingFailed }
+        actions.notice = nil
+        try expect(names() == withLive.sorted() && names(elsewhere) == ["IMG 1.png", "LIVE_1.MOV"], "a Live Photo is never split: \(names()) \(names(elsewhere))")
     }
 
     private static func conversions(_ engine: EditEngine, in parent: URL) async throws {

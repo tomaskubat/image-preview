@@ -55,7 +55,9 @@ A tag pushed without `make release` is built by the [release workflow](.github/w
 
 Use Finder’s **Open With > Image Preview** to open an image in the viewer. You can also drag an image onto the app icon.
 
-Image Preview reads the formats macOS can decode, including the HEIC files that Apple Photos exports.
+Image Preview reads the formats macOS can decode, including the HEIC files that Apple Photos exports and the camera RAW formats macOS supports. A grid thumbnail of a RAW file is drawn from the preview the camera embedded when that preview is large enough, and the viewer develops the RAW data. Resize and Export save a RAW file as a copy in another format.
+
+**Live Photos.** A HEIC or JPEG still with a `.mov` video of the same name in the same folder is a Live Photo, as exported from Photos or imported with Image Capture. The still must carry the identifier the camera writes into both files, so a clip that only shares a name with a photo is left alone. The thumbnail shows a Live Photo badge, and the viewer has a button that plays the video once over the photo. Rename, Move To, Move to Trash and Duplicate take both files, and Undo brings both back. If the video cannot follow, the photo stays where it was.
 
 Click a thumbnail for a preview. The preview pane shows the file name, the format and the pixel size as displayed. Use Command-click for individual photos or Shift-click for a range. Double-click, press Return or press Space to open the viewer. A single photo opens the sorted folder sequence. A multiple selection limits browsing to that selection.
 

@@ -65,6 +65,9 @@ struct PhotoViewer<OrganizationControls: View>: View {
     let move: (Int) -> Void
     let close: () -> Void
     let organizationControls: OrganizationControls
+    /// The video of a Live Photo to play over the photo, and what to call when it ends.
+    var liveVideo: URL? = nil
+    var liveFinished: () -> Void = {}
     /// A fit-to-window frame that memory already holds, read without waiting.
     var remembered: (URL, Int) -> CGImage? = { _, _ in nil }
     let load: @Sendable (URL, ViewerImageRequest) async -> CGImage?
@@ -111,6 +114,14 @@ struct PhotoViewer<OrganizationControls: View>: View {
                 }
             }
             .onGeometryChange(for: CGSize.self, of: \.size) { viewportSize = $0 }
+            .overlay {
+                if let liveVideo {
+                    LivePhotoPlayer(video: liveVideo, finished: liveFinished)
+                        .id(liveVideo)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .onTapGesture(perform: liveFinished)
+                }
+            }
             .padding(10)
             .background(Color(nsColor: .textBackgroundColor))
             Divider()

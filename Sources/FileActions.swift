@@ -158,6 +158,13 @@ final class PhotoFileActions {
                     let copy = try await EditEngine.shared.duplicate(photo)
                     if rating != .unrated { try? await browser.setRating(rating, for: copy) }
                     copies.append(copy)
+                    // The copy of a Live Photo gets a copy of the video under the same new name.
+                    let videoCopy = await Task.detached(priority: .userInitiated) { () -> URL? in
+                        guard let video = LivePhoto.video(of: photo) else { return nil }
+                        let twin = copy.deletingPathExtension().appendingPathExtension(video.pathExtension)
+                        return (try? FileManager.default.copyItem(at: video, to: twin)) == nil ? nil : twin
+                    }.value
+                    if let videoCopy { copies.append(videoCopy) }
                 } catch {
                     failure = failure ?? error.localizedDescription
                 }

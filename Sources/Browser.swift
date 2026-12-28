@@ -412,16 +412,19 @@ final class Browser {
         let positions = doomed.compactMap { photoIndices[$0] }
         let following = positions.max().flatMap { last in photos[(last + 1)...].first { !gone.contains($0) } }
         let preceding = positions.min().flatMap { first in photos[..<first].last { !gone.contains($0) } }
-        return await trashFiles(doomed, selecting: (following ?? preceding)?.lastPathComponent)
+        return await trashFiles(doomed, withVideos: true, selecting: (following ?? preceding)?.lastPathComponent)
     }
 
     /// Moves any files to the Trash, also ones the grid does not list, such as a copy that an undo takes back.
-    func trashFiles(_ doomed: [URL], selecting: String? = nil) async -> FileOutcome<TrashedFile> {
+    /// With `withVideos` the video of a Live Photo goes with its photo.
+    func trashFiles(_ doomed: [URL], withVideos: Bool = false, selecting: String? = nil) async -> FileOutcome<TrashedFile> {
         let outcome = await Task.detached(priority: .userInitiated) { [moveToTrash] in
             var outcome = FileOutcome<TrashedFile>()
             for photo in doomed {
                 do {
+                    let video = withVideos ? LivePhoto.video(of: photo) : nil
                     outcome.done.append(TrashedFile(original: photo, trashed: try moveToTrash(photo)))
+                    if let video { outcome.done.append(TrashedFile(original: video, trashed: try moveToTrash(video))) }
                 } catch {
                     outcome.failure = outcome.failure ?? error.localizedDescription
                 }
@@ -472,20 +475,34 @@ final class Browser {
     }
 
     /// Moves or renames a photo. Its rating goes with it and other windows hear of the change.
+    /// The video of a Live Photo follows under the photo's new name. If it cannot, the photo goes back.
     /// `expecting` is the file as the user saw it when confirming. A file that changed since is left alone.
     func relocate(_ photo: URL, to destination: URL, expecting: PhotoFileSelection? = nil) async throws {
+        let video = await Task.detached(priority: .userInitiated) { LivePhoto.video(of: photo) }.value
+        try await relocateFile(photo, to: destination, expecting: expecting)
+        guard let video else { return }
+        let videoDestination = destination.deletingPathExtension().appendingPathExtension(video.pathExtension)
+        do {
+            try await relocateFile(video, to: videoDestination)
+        } catch {
+            try? await relocateFile(destination, to: photo)
+            throw PhotoOrganizationError.livePhotoVideo
+        }
+    }
+
+    private func relocateFile(_ file: URL, to destination: URL, expecting: PhotoFileSelection? = nil) async throws {
         let selection: PhotoFileSelection
         if let expecting {
             selection = expecting
         } else {
-            selection = try await organization.selectFile(photo)
+            selection = try await organization.selectFile(file)
         }
         let folder = destination.deletingLastPathComponent()
         let change: PhotoLocationChange
-        if organizationPath(photo.deletingLastPathComponent()) == organizationPath(folder) {
+        if organizationPath(file.deletingLastPathComponent()) == organizationPath(folder) {
             change = try await organization.rename(selection, to: PhotoFileSelection.nameStem(of: destination), origin: organizationOrigin)
         } else {
-            guard photo.lastPathComponent == destination.lastPathComponent else { throw PhotoOrganizationError.unavailable }
+            guard file.lastPathComponent == destination.lastPathComponent else { throw PhotoOrganizationError.unavailable }
             change = try await organization.move(selection, to: folder, origin: organizationOrigin)
         }
         await applyOrganizationChange(.location(change))
@@ -519,6 +536,7 @@ final class Browser {
     private func didChangeFiles(in directory: URL, selecting: String? = nil) {
         let destination = folderURL(directory)
         listings.invalidate(under: destination)
+        LivePhotoBadges.shared.forget()
         if isSearching, loadedFolder != nil {
             // The results may hold files of any subfolder, so they are searched again from a fresh index.
             if let selecting { pendingSelection = selecting }
@@ -1016,6 +1034,7 @@ final class Browser {
         let sourcePath = organizationPath(sourceFolder)
         let destinationPath = organizationPath(destinationFolder)
         let isRename = sourcePath == destinationPath
+        LivePhotoBadges.shared.forget()
         listings.invalidate(under: sourceFolder)
         if !isRename { listings.invalidate(under: destinationFolder) }
         forgetRatings(in: [sourcePath, destinationPath])
