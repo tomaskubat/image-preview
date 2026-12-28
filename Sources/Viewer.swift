@@ -115,12 +115,15 @@ struct PhotoViewer<OrganizationControls: View>: View {
             }
             .onGeometryChange(for: CGSize.self, of: \.size) { viewportSize = $0 }
             .overlay {
+                // The video draws over the fitted photo, which stays visible until the first frame is ready.
                 if let liveVideo {
                     LivePhotoPlayer(video: liveVideo, finished: liveFinished)
                         .id(liveVideo)
-                        .background(Color(nsColor: .textBackgroundColor))
                         .onTapGesture(perform: liveFinished)
                 }
+            }
+            .onChange(of: liveVideo) { _, video in
+                if video != nil { zoom = .fit }
             }
             .padding(10)
             .background(Color(nsColor: .textBackgroundColor))
