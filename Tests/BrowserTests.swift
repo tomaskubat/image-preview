@@ -267,6 +267,76 @@ struct BrowserTests {
         resorted.setSort(.name)
         resorted.saveState()
 
+        // Search: names are matched across subfolders, without case or accents, and packages are not entered.
+        let library = fixture.appendingPathComponent("Library", isDirectory: true)
+        for (folder, names) in [
+            ("", ["Beach Sunrise.jpg", "notes.txt"]),
+            ("2024/Trip", ["beach_sunset.HEIC", "Mountain.jpg", ".hidden beach.jpg"]),
+            ("2023", ["Pláž u moře.png", "BEACH copy.jpg"]),
+            ("Bundle.app/Contents", ["beach icon.png"]),
+        ] {
+            let directory = library.appendingPathComponent(folder, isDirectory: true)
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            for name in names { try Data().write(to: directory.appendingPathComponent(name)) }
+        }
+        let finder = Browser(defaults: leavingDefaults, samples: nil)
+        finder.open(library)
+        try await waitForListing(finder)
+        expect(finder.photos.count == 1, "the folder itself lists one photo")
+        finder.select(finder.photos[0])
+        func found() -> [String] { finder.photos.map(\.lastPathComponent) }
+        finder.setSearch("beach")
+        try await waitFor { !finder.searchRunning && found().count == 3 }
+        expect(found() == ["BEACH copy.jpg", "Beach Sunrise.jpg", "beach_sunset.HEIC"], "matches come from every subfolder in name order")
+        finder.setSearch("beach sun")
+        try await waitFor { found() == ["Beach Sunrise.jpg", "beach_sunset.HEIC"] }
+        finder.setSearch("plaz")
+        try await waitFor { found() == ["Pláž u moře.png"] }
+        expect(finder.isSearching && finder.searchTotal == 1, "a query without accents finds an accented name")
+        finder.setSearch("zzz")
+        try await waitFor { found().isEmpty && !finder.searchRunning }
+        finder.setSearch("mountain")
+        try await waitFor { found() == ["Mountain.jpg"] }
+        let mountain = finder.photos[0]
+        try await finder.setRating(.four, for: mountain)
+        try await waitFor { finder.rating(of: mountain) == .four }
+        finder.setSearch("")
+        try await waitForListing(finder)
+        try await waitFor { found() == ["Beach Sunrise.jpg"] }
+        expect(!finder.isSearching && finder.selected.count == 1,
+               "clearing the search returns to the folder and its selection (\(finder.isSearching), \(finder.selected.map(\.lastPathComponent)), \(finder.active?.lastPathComponent ?? "nil"))")
+        finder.setSearch("sunset")
+        try await waitFor { found() == ["beach_sunset.HEIC"] }
+        finder.showInFolder(finder.photos[0])
+        try await waitForListing(finder)
+        try await waitFor { finder.folder?.lastPathComponent == "Trip" && finder.active?.lastPathComponent == "beach_sunset.HEIC" }
+        expect(!finder.isSearching && found().count == 2, "Show in Folder opens the photo's own folder with it selected")
+
+        // Speed: 60,000 names in 300 folders are read once and then searched in memory.
+        let big = fixture.appendingPathComponent("Big", isDirectory: true)
+        for folder in 0..<300 {
+            let directory = big.appendingPathComponent("Shoot \(folder / 20)/Day \(folder)", isDirectory: true)
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            for photo in 0..<200 {
+                let handle = open(directory.appendingPathComponent("IMG_\(folder)_\(photo).jpg").path, O_CREAT | O_WRONLY, 0o644)
+                if handle >= 0 { close(handle) }
+            }
+        }
+        let clock = ContinuousClock()
+        var index: PhotoNameIndex!
+        let walk = clock.measure {
+            index = PhotoNameIndex(root: big, includeHidden: false)
+            while !index.isComplete { usleep(2_000) }
+        }
+        expect(index.count == 60_000, "every photo of the tree is indexed (\(index.count))")
+        var results: PhotoNameIndex.Results!
+        let narrow = clock.measure { results = index.search(PhotoNameIndex.tokens("img_17_19"), limit: Browser.searchLimit) }
+        expect(results.total == 11 && results.complete, "an exact fragment finds its files (\(results.total))")
+        let wide = clock.measure { results = index.search(PhotoNameIndex.tokens("img"), limit: Browser.searchLimit) }
+        expect(results.total == 60_000 && results.photos.count == Browser.searchLimit, "a wide query is capped for the grid")
+        print("PASS search index: 60,000 names read in \(walk), narrow query \(narrow), widest query \(wide)")
+        expect(walk < .seconds(3) && narrow < .milliseconds(50) && wide < .milliseconds(400), "the index is fast enough to search while typing")
+
         let watched = fixture.appendingPathComponent("Watched", isDirectory: true)
         try files.createDirectory(at: watched, withIntermediateDirectories: false)
         try Data().write(to: watched.appendingPathComponent("One.jpg"))

@@ -147,6 +147,7 @@ struct BrowserWindow: View {
     @AppStorage("previewHeight") private var previewHeight = Self.defaultPreview
     @Environment(\.displayScale) private var displayScale
     @FocusState private var keyboardFocus: Bool
+    @FocusState private var searchFocus: Bool
     @State private var browser = Browser()
     @State private var openTarget = PhotoOpenTarget()
     @AppStorage("thumbnailWidth") private var thumbnailWidth = 162.0
@@ -319,6 +320,34 @@ struct BrowserWindow: View {
                     toolbarButton("Back", "chevron.left", enabled: browser.canGoBack) { browser.historyStep(-1) }
                     toolbarButton("Forward", "chevron.right", enabled: browser.canGoForward) { browser.historyStep(1) }
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Search Names", text: Binding(get: { browser.searchText }, set: { browser.setSearch($0) }))
+                            .textFieldStyle(.plain)
+                            .focused($searchFocus)
+                            .onSubmit { keyboardFocus = true }
+                            .onExitCommand {
+                                browser.setSearch("")
+                                keyboardFocus = true
+                            }
+                            .accessibilityLabel("Search Names in This Folder and Its Subfolders")
+                        if !browser.searchText.isEmpty {
+                            Button {
+                                browser.setSearch("")
+                                keyboardFocus = true
+                            } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear Search")
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(width: 190, height: 26)
+                    .help("Search photo names in this folder and its subfolders")
+                    .disabled(browser.folder == nil)
+                }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Menu {
                         Picker("Sort By", selection: Binding(get: { browser.sort }, set: { browser.setSort($0) })) {
@@ -335,7 +364,7 @@ struct BrowserWindow: View {
                     } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }
                     .help("Sort photos")
                     PhotoRatingFilterMenu(filter: Binding(get: { browser.ratingFilter }, set: browser.setRatingFilter))
-                        .disabled(browser.folder == nil)
+                        .disabled(browser.folder == nil || browser.isSearching)
                     Menu {
                         Toggle("Show Hidden Files", isOn: Binding(
                             get: { browser.showHidden }, set: { browser.setShowHidden($0) }
@@ -345,6 +374,12 @@ struct BrowserWindow: View {
                     .help("Location options")
                     toolbarButton("Open Folder", "folder") { chooseFolder() }
                         .keyboardShortcut("o", modifiers: .command)
+                        .background {
+                            // ⌘F puts the cursor in the search field.
+                            Button("Search") { searchFocus = true }
+                                .keyboardShortcut("f", modifiers: .command)
+                                .hidden()
+                        }
                     toolbarButton("Refresh", "arrow.clockwise", enabled: browser.folder != nil) { browser.refresh() }
                         .keyboardShortcut("r", modifiers: .command)
                     ViewPhotoButton(browser: browser)
@@ -372,6 +407,13 @@ struct BrowserWindow: View {
                 }
             } else if let error = browser.folderError {
                 ContentUnavailableView("Couldn’t Open Folder", systemImage: "folder.badge.questionmark", description: Text(error))
+            } else if browser.isSearching, browser.photos.isEmpty {
+                if browser.searchRunning {
+                    ProgressView("Searching Subfolders")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView.search(text: browser.searchText)
+                }
             } else if browser.ratingFilter != .all, !browser.hasRatingSnapshot {
                 ProgressView("Loading Ratings")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -575,6 +617,12 @@ struct BrowserWindow: View {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(PhotoContextMenuItem("View") { browser.show(photo) })
+        if browser.isSearching {
+            menu.addItem(PhotoContextMenuItem("Show in Folder") {
+                browser.showInFolder(photo)
+                keyboardFocus = true
+            })
+        }
         let edit = PhotoContextMenuItem("Edit") { editPhoto(photo) }
         edit.isEnabled = canEditPhoto(photo)
         menu.addItem(edit)
@@ -1127,6 +1175,16 @@ private struct GridStatusBar: View {
 
     private var status: String {
         if browser.loading { return "Loading…" }
+        if browser.isSearching {
+            let shown = browser.photos.count
+            let total = browser.searchTotal
+            let matches = total > shown ? "\(shown) of \(total) matches" : "\(shown) \(shown == 1 ? "match" : "matches")"
+            let more = browser.searchRunning ? "  ·  searching…" : browser.searchTruncated ? "  ·  not every subfolder searched" : ""
+            let selected = browser.selected.count
+            // The folder of the selected match, since a match can be anywhere under the open folder.
+            let place = browser.active.map { "  ·  " + browser.folderName(folderURL($0.deletingLastPathComponent())) } ?? ""
+            return matches + more + (selected > 1 ? "  ·  \(selected) selected" : place)
+        }
         let count = browser.photos.count
         let total = browser.folderPhotoCount
         let selected = browser.selected.count

@@ -235,6 +235,8 @@ struct FolderChange: Sendable {
     var modified: Set<String> = []
     /// The names of files whose extended attributes were written.
     var attributes: Set<String> = []
+    /// Something appeared, went away or was renamed in a subfolder.
+    var deeper = false
 }
 
 /// Watches one folder and reports changes to the items directly in it. Changes deeper down are ignored.
@@ -279,15 +281,17 @@ final class FolderWatcher {
                         change.listing = true
                         continue
                     }
-                    guard path.deletingLastPathComponent == target.path else { continue }
-                    let name = path.lastPathComponent
-                    if flag & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed) != 0 {
-                        change.listing = true
+                    let moved = flag & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed) != 0
+                    guard path.deletingLastPathComponent == target.path else {
+                        if moved { change.deeper = true }
+                        continue
                     }
+                    let name = path.lastPathComponent
+                    if moved { change.listing = true }
                     if flag & kFSEventStreamEventFlagItemModified != 0 { change.modified.insert(name) }
                     if flag & kFSEventStreamEventFlagItemXattrMod != 0 { change.attributes.insert(name) }
                 }
-                if change.listing || !change.modified.isEmpty || !change.attributes.isEmpty { target.report(change) }
+                if change.listing || change.deeper || !change.modified.isEmpty || !change.attributes.isEmpty { target.report(change) }
             }, &context, [path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, UInt32(flags)
         ) else { return nil }
         self.stream = stream

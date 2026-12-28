@@ -41,6 +41,24 @@ final class Browser {
     /// The last ordering that was computed, so a return to that folder needs no second pass over its files.
     @ObservationIgnored private var orderMemo: (folder: URL, sort: PhotoSort, listed: [URL], ordered: [URL])?
     @ObservationIgnored private var sortRequest: Task<Void, Never>?
+
+    /// The text of the search field. While it holds a word, the grid shows the photos under the open folder,
+    /// subfolders included, whose names contain every word.
+    private(set) var searchText = ""
+    /// The search is still reading folders, so more matches may come.
+    private(set) var searchRunning = false
+    /// How many names match. The grid shows at most `searchLimit` of them.
+    private(set) var searchTotal = 0
+    private(set) var searchTruncated = false
+    private var searchRatings: [String: FolderRatings] = [:]
+    nonisolated static let searchLimit = 10_000
+    @ObservationIgnored private var searchIndex: PhotoNameIndex?
+    /// The grid holds search results at the moment, not the listing of the folder.
+    @ObservationIgnored private var showsSearchResults = false
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private let searchWork = BrowserWork(name: "Image Preview search", concurrency: 1, qualityOfService: .userInitiated)
+
+    var isSearching: Bool { !PhotoNameIndex.tokens(searchText).isEmpty }
     @ObservationIgnored private let sortWork = BrowserWork(name: "Image Preview sorting", concurrency: 1, qualityOfService: .userInitiated)
     private var diskName = "Startup Disk"
     private var volumeNames: [URL: String] = [:]
@@ -392,6 +410,14 @@ final class Browser {
     private func didChangeFiles(in directory: URL, selecting: String? = nil) {
         let destination = folderURL(directory)
         listings.invalidate(under: destination)
+        if isSearching, loadedFolder != nil {
+            // The results may hold files of any subfolder, so they are searched again from a fresh index.
+            if let selecting { pendingSelection = selecting }
+            searchIndex?.cancel()
+            searchIndex = nil
+            runSearch()
+            return
+        }
         guard let folder,
               organizationPath(folder.resolvingSymlinksInPath()) == organizationPath(destination.resolvingSymlinksInPath()) else { return }
 
@@ -446,6 +472,15 @@ final class Browser {
 
     private func folderChanged(_ change: FolderChange, in directory: URL) {
         guard loadedFolder == directory, folder == directory else { return }
+        if change.listing || change.deeper {
+            // The index of names is out of date. It is read again for the next search, or now if one is shown.
+            searchIndex?.cancel()
+            searchIndex = nil
+            if isSearching {
+                runSearch()
+                return
+            }
+        }
         if change.listing {
             // A folder that went away is read through the normal path, which reports it as unavailable.
             if FileManager.default.fileExists(atPath: directory.path) { didChangeFiles(in: directory) } else { refresh() }
@@ -466,6 +501,14 @@ final class Browser {
     func open(_ directory: URL, record: Bool = true, force: Bool = false, keepViewer: Bool = false) {
         let url = folderURL(directory)
         if folder == url, record { return }
+        if folder != url {
+            // A search belongs to the folder it was typed in.
+            searchText = ""
+            searchIndex?.cancel()
+            searchIndex = nil
+        }
+        searchTask?.cancel()
+        searchRunning = false
         if openedPhotoReveal?.folder != url { openedPhotoReveal = nil }
         if launchFolder != url { launchFolder = nil }
         rememberSelection()
@@ -578,6 +621,95 @@ final class Browser {
         return ordered
     }
 
+    /// Called with every change of the search field.
+    func setSearch(_ text: String) {
+        guard text != searchText else { return }
+        let wasSearching = isSearching
+        searchText = text
+        guard let folder else { return }
+        if isSearching {
+            if !wasSearching { rememberSelection() }
+            // A folder that is still loading starts the search itself once it is listed.
+            if loadedFolder == folder { runSearch() }
+        } else if wasSearching {
+            searchTask?.cancel()
+            searchRunning = false
+            searchRatings = [:]
+            open(folder, record: false)
+        }
+    }
+
+    /// Shows the photo's own folder with the photo selected, and ends the search.
+    func showInFolder(_ photo: URL) {
+        searchText = ""
+        searchTask?.cancel()
+        searchRunning = false
+        searchRatings = [:]
+        revealOpenedPhoto(photo, selected: [photo])
+    }
+
+    private func runSearch() {
+        guard let root = loadedFolder ?? folder else { return }
+        let tokens = PhotoNameIndex.tokens(searchText)
+        guard !tokens.isEmpty else { return }
+        if searchIndex?.root != root || searchIndex?.includeHidden != showHidden {
+            searchIndex?.cancel()
+            searchIndex = PhotoNameIndex(root: root, includeHidden: showHidden)
+        }
+        guard let index = searchIndex else { return }
+        searchTask?.cancel()
+        searchRunning = true
+        searchTask = Task { [weak self, searchWork] in
+            var shown: [URL]?
+            while !Task.isCancelled {
+                // Read before the search, so a walk that ends in between is searched once more.
+                let complete = index.isComplete
+                guard let results = await searchWork.run({ _ in index.search(tokens, limit: Browser.searchLimit) }),
+                      !Task.isCancelled, let self else { return }
+                if results.photos != shown {
+                    shown = results.photos
+                    await self.showSearch(results, in: root)
+                    guard !Task.isCancelled else { return }
+                }
+                self.searchTotal = results.total
+                self.searchTruncated = results.truncated
+                if complete {
+                    self.searchRunning = false
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+    }
+
+    private func showSearch(_ results: PhotoNameIndex.Results, in root: URL) async {
+        let ordered = await order(results.photos, in: root)
+        guard !Task.isCancelled, isSearching, folder == root else { return }
+        let selection = currentSelection
+        showsSearchResults = true
+        listedPhotos = results.photos
+        allPhotos = ascending ? ordered : ordered.reversed()
+        lastGridClick = nil
+        replacePhotos(allPhotos)
+        if let target = pendingSelection.flatMap({ name in allPhotos.first { $0.lastPathComponent == name } }) {
+            pendingSelection = nil
+            select(target)
+            scrollTarget = target
+        } else if selection.files.contains(where: { photoIndices[$0] != nil }) {
+            restoreSelection(Selection(files: selection.files, active: selection.active, anchor: selection.anchor, gridLocation: nil))
+        } else {
+            // Nothing selected is left among the matches: the first match is selected, so the preview shows it.
+            restoreSelection(nil)
+        }
+        // Ratings live per folder. They are read for the folders of the results, so the badges follow the photos.
+        let paths = Set(results.photos.map { organizationPath($0.deletingLastPathComponent()) }).subtracting(searchRatings.keys)
+        for path in paths {
+            guard let ratings = try? await organization.ratings(in: URL(fileURLWithPath: path, isDirectory: true)) else { continue }
+            guard !Task.isCancelled, isSearching, folder == root else { return }
+            searchRatings[path] = ratings
+        }
+    }
+
     func setSort(_ value: PhotoSort) {
         guard value != sort else { return }
         sort = value
@@ -601,6 +733,13 @@ final class Browser {
         revealInTree(url)
         loadedFolder = url
         watch(url)
+        if isSearching {
+            // The folder was read again while a search is shown: the grid goes straight to the new results.
+            loading = false
+            runSearch()
+            return
+        }
+        showsSearchResults = false
         listedPhotos = contents.photos
         allPhotos = ascending ? ordered : ordered.reversed()
         let reveal = openedPhotoReveal?.selection
@@ -629,6 +768,8 @@ final class Browser {
 
     func rating(of photo: URL) -> PhotoRating {
         if session?.isExternal == true, viewedPhoto == photo { return openedPhotoRatings[photo] }
+        // A search lists photos of many folders, and a rating is looked up by name within its own folder.
+        if isSearching { return searchRatings[organizationPath(photo.deletingLastPathComponent())]?[photo] ?? .unrated }
         return folderRatings[photo]
     }
 
@@ -733,7 +874,7 @@ final class Browser {
     }
 
     private var filteredPhotos: [URL] {
-        guard hasRatingSnapshot, ratingError == nil else { return allPhotos }
+        guard !isSearching, hasRatingSnapshot, ratingError == nil else { return allPhotos }
         return ratingFilter.apply(to: allPhotos, ratings: folderRatings)
     }
 
@@ -752,6 +893,9 @@ final class Browser {
             let photoFolder = organizationPath(photo.deletingLastPathComponent())
             forgetRatings(in: [photoFolder])
             if openedPhotoFolder.map(organizationPath) == photoFolder { reloadOpenedPhotoRatings() }
+            if isSearching, let ratings = try? await organization.ratings(in: URL(fileURLWithPath: photoFolder, isDirectory: true)) {
+                searchRatings[photoFolder] = ratings
+            }
             guard let folder, organizationPath(folder) == photoFolder else { return }
             await reloadRatings(for: folder)
         case let .location(change):
@@ -841,7 +985,8 @@ final class Browser {
     }
 
     private func rememberSelection() {
-        guard let folder, loadedFolder == folder else { return }
+        // The selection among search results is not the folder's own, which is kept for the return to it.
+        guard let folder, loadedFolder == folder, !showsSearchResults else { return }
         memories[folder] = currentSelection
     }
 
