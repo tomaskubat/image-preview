@@ -1,6 +1,6 @@
 # Image Preview development
 
-Image Preview is a native macOS photo browser. Its interface is in English. Preserve source images during editing. Only rename or move files in response to an explicit action in the app. The one command that overwrites a photo is Resize with Replace original, and it asks for confirmation first. See [the spec](docs/specifikace.md) and [the performance measurements](docs/vykon.md).
+Image Preview is a native macOS photo browser. Its interface is in English. Preserve source images during editing. Only rename or move files in response to an explicit action in the app. The one command that changes what a photo's name points to is Resize with Replace original. It asks for confirmation first and moves the original to the Trash. Commands that change files register with Undo. See [the spec](docs/specifikace.md) and [the performance measurements](docs/vykon.md).
 
 ## Verification
 

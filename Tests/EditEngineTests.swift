@@ -64,7 +64,148 @@ struct EditEngineTests {
         try await invalidInputs(engine, in: folder)
         print("PASS invalid crop, adjustment, photo, and cancellation handling")
         try await conversions(engine, in: folder)
-        print("PASS resize presets and sizes, format export, kept and omitted metadata, replaced original, duplicate")
+        print("PASS resize presets and sizes, format export, kept and omitted metadata, duplicate")
+        try await fileActions(in: folder)
+        print("PASS commands on a selection with Undo and Redo: trash, rename, move, duplicate, resize in place, export")
+    }
+
+    /// The commands of the window on one photo and on a selection, each taken back and done again.
+    @MainActor
+    private static func fileActions(in parent: URL) async throws {
+        let files = FileManager.default
+        let album = parent.appendingPathComponent("Actions", isDirectory: true)
+        let elsewhere = parent.appendingPathComponent("Actions Elsewhere", isDirectory: true)
+        let bin = parent.appendingPathComponent("Actions Trash", isDirectory: true)
+        for folder in [album, elsewhere, bin] { try files.createDirectory(at: folder, withIntermediateDirectories: false) }
+        let image = try bitmap(width: 200, height: 100) { x, _ in x < 100 ? red : blue }
+        for number in 1...4 { try write(image, as: .jpeg, to: album.appendingPathComponent("IMG \(number).jpg")) }
+
+        let suite = "image-preview-actions-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let browser = Browser(
+            defaults: defaults, samples: nil, organization: PhotoOrganization(databaseURL: nil, samples: nil),
+            moveToTrash: { photo in
+                let trashed = bin.appendingPathComponent(UUID().uuidString + " " + photo.lastPathComponent)
+                try FileManager.default.moveItem(at: photo, to: trashed)
+                return trashed
+            }
+        )
+        browser.open(album)
+        try await waitForBrowser { !browser.loading && browser.photos.count == 4 }
+        let undo = UndoManager()
+        let actions = PhotoFileActions()
+        actions.browser = browser
+        actions.undoManager = undo
+        func names(_ folder: URL = album) -> [String] {
+            ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted()
+        }
+        func settle() async throws {
+            try await waitForBrowser { !actions.isBusy }
+            try await waitForBrowser { !browser.loading }
+        }
+        func width(_ name: String) -> Int {
+            guard let source = CGImageSourceCreateWithURL(album.appendingPathComponent(name) as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return 0 }
+            return properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+        }
+        let original = ["IMG 1.jpg", "IMG 2.jpg", "IMG 3.jpg", "IMG 4.jpg"]
+        let photos = browser.photos
+
+        // Trash, taken back and done again.
+        actions.trash([photos[0]])
+        try await settle()
+        try expect(names() == Array(original.dropFirst()) && undo.canUndo && undo.undoActionName == "Move to Trash", "a trashed photo can be undone")
+        undo.undo()
+        try await settle()
+        try expect(names() == original && undo.canRedo && undo.redoActionName == "Move to Trash", "Undo puts the photo back from the Trash")
+        try await waitForBrowser { browser.photos.count == 4 }
+        undo.redo()
+        try await settle()
+        try expect(names() == Array(original.dropFirst()), "Redo moves it to the Trash again")
+        undo.undo()
+        try await settle()
+        try expect(names() == original, "a second Undo puts it back once more")
+        try await waitForBrowser { browser.photos.count == 4 }
+
+        // A numbered rename of the selection.
+        actions.rename(photos, base: "Trip", start: 9)
+        try await settle()
+        try expect(names() == ["Trip 09.jpg", "Trip 10.jpg", "Trip 11.jpg", "Trip 12.jpg"], "the selection is numbered with padded numbers: \(names())")
+        try expect(undo.undoActionName == "Rename 4 Photos", "the rename is one step of Undo")
+        try await waitForBrowser { browser.photos.map(\.lastPathComponent) == names() }
+        undo.undo()
+        try await settle()
+        try expect(names() == original, "Undo gives every photo its name back: \(names())")
+
+        // A name that is taken leaves that photo alone and reports it.
+        actions.rename([photos[0], photos[1]], base: "IMG", start: 2)
+        try await settle()
+        guard case .failure? = actions.notice else { throw EditEngineError.encodingFailed }
+        try expect(names() == ["IMG 1.jpg", "IMG 2.jpg", "IMG 3.jpg", "IMG 4.jpg"], "a rename onto existing names changes nothing: \(names())")
+        actions.notice = nil
+
+        // Moving two photos and taking it back.
+        try await waitForBrowser { browser.photos.count == 4 }
+        actions.move([photos[0], photos[1]], to: elsewhere)
+        try await settle()
+        try expect(names() == ["IMG 3.jpg", "IMG 4.jpg"] && names(elsewhere) == ["IMG 1.jpg", "IMG 2.jpg"], "the selection moves together")
+        try await waitForBrowser { browser.photos.count == 2 }
+        undo.undo()
+        try await settle()
+        try expect(names() == original && names(elsewhere).isEmpty, "Undo moves the photos back")
+        try await waitForBrowser { browser.photos.count == 4 }
+
+        // A duplicate, which Undo sends to the Trash.
+        actions.duplicate([photos[0]])
+        try await settle()
+        try expect(names().contains("IMG 1 copy.jpg"), "Duplicate makes a copy")
+        try await waitForBrowser { browser.active?.lastPathComponent == "IMG 1 copy.jpg" }
+        undo.undo()
+        try await settle()
+        try expect(names() == original, "Undo removes the copy")
+        try await waitForBrowser { browser.photos.count == 4 }
+
+        // Resize in place: the original goes to the Trash and comes back with Undo. The rating stays with the photo.
+        try await browser.setRating(.three, for: photos[0])
+        try await waitForBrowser { browser.rating(of: photos[0]) == .three }
+        let revision = browser.photoRevision
+        actions.convert(PhotoConversionRequest(photos: [photos[0], photos[1]], longEdge: 100, destination: .replace), name: "Resize", progress: "Resizing")
+        try await settle()
+        try expect(names() == original && width("IMG 1.jpg") == 100 && width("IMG 2.jpg") == 100 && width("IMG 3.jpg") == 200,
+                   "the chosen photos are resized in place: \(names()) \(width("IMG 1.jpg"))")
+        try expect(names(bin).filter { $0.hasSuffix("IMG 1.jpg") }.count >= 1 && browser.photoRevision > revision, "the original is in the Trash and the photo is drawn again")
+        try await waitForBrowser { browser.rating(of: photos[0]) == .three }
+        try expect(undo.undoActionName == "Resize 2 Photos", "the resize is one step of Undo")
+        undo.undo()
+        try await settle()
+        try expect(names() == original && width("IMG 1.jpg") == 200 && width("IMG 2.jpg") == 200, "Undo brings the originals back")
+        undo.redo()
+        try await settle()
+        try expect(width("IMG 1.jpg") == 100 && width("IMG 2.jpg") == 100, "Redo puts the resized photos in place again")
+        undo.undo()
+        try await settle()
+        try expect(width("IMG 1.jpg") == 200, "and Undo restores the originals again")
+
+        // A photo that is already small enough is left alone.
+        actions.convert(PhotoConversionRequest(photos: [photos[2]], longEdge: 400, destination: .replace), name: "Resize", progress: "Resizing")
+        try await settle()
+        try expect(width("IMG 3.jpg") == 200, "Resize never enlarges")
+        actions.notice = nil
+
+        // Export of a selection into a folder, with names that do not collide.
+        try Data().write(to: elsewhere.appendingPathComponent("IMG 1.png"))
+        actions.convert(
+            PhotoConversionRequest(photos: [photos[0], photos[1]], format: .png, destination: .folder(elsewhere)),
+            name: "Export", progress: "Exporting"
+        )
+        try await settle()
+        try expect(names(elsewhere) == ["IMG 1 2.png", "IMG 1.png", "IMG 2.png"], "exports get their own names: \(names(elsewhere))")
+        guard case .finished? = actions.notice else { throw EditEngineError.encodingFailed }
+        actions.notice = nil
+        undo.undo()
+        try await settle()
+        try expect(names(elsewhere) == ["IMG 1.png"] && names() == original, "Undo removes only the exported copies")
     }
 
     private static func conversions(_ engine: EditEngine, in parent: URL) async throws {
@@ -128,16 +269,6 @@ struct EditEngineTests {
         let matte = folder.appendingPathComponent("Clear.jpg")
         try await engine.convert(transparent, to: matte, PhotoConversion(format: .jpeg))
         try expect(try pixel(read(matte), x: 8, y: 8).isNear(Pixel(255, 255, 255), tolerance: 2), "transparency turns white in JPEG")
-
-        let replaced = folder.appendingPathComponent("Replaced.jpg")
-        try FileManager.default.copyItem(at: source, to: replaced)
-        try await expectFailure(.destinationExists) {
-            try await engine.convert(replaced, to: resized, PhotoConversion(format: .jpeg, longEdge: 16), replacingSource: true)
-        }
-        try await engine.convert(replaced, to: replaced, PhotoConversion(format: .jpeg, longEdge: 24), replacingSource: true)
-        let now = try read(replaced)
-        try expect(now.width == 12 && now.height == 24, "the original is replaced with the resized photo")
-        try expect(try Data(contentsOf: resized) != original && Data(contentsOf: source) == original, "replacing touches only its own file")
 
         let first = try await engine.duplicate(source)
         let second = try await engine.duplicate(source)

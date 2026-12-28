@@ -206,21 +206,29 @@ struct BrowserTests {
         try await waitForListing(relaunched)
         expect(relaunched.folder == folderURL(visited) && relaunched.active == openedPhoto, "leaving the viewer still reveals the opened photo")
 
-        // The Trash of the tests is a plain removal, so a run leaves nothing in the user's Trash.
+        // The Trash of the tests is a folder of the fixture, so a run leaves nothing in the user's Trash.
+        let bin = fixture.appendingPathComponent("Trash", isDirectory: true)
+        try files.createDirectory(at: bin, withIntermediateDirectories: false)
+        let moveToBin: @Sendable (URL) throws -> URL = { photo in
+            let trashed = bin.appendingPathComponent(UUID().uuidString + " " + photo.lastPathComponent)
+            try FileManager.default.moveItem(at: photo, to: trashed)
+            return trashed
+        }
         let album = fixture.appendingPathComponent("Album", isDirectory: true)
         try files.createDirectory(at: album, withIntermediateDirectories: false)
         for name in ["A.jpg", "B.jpg", "C.jpg", "D.jpg"] { try Data().write(to: album.appendingPathComponent(name)) }
-        let sorting = Browser(defaults: leavingDefaults, samples: nil, moveToTrash: { try FileManager.default.removeItem(at: $0) })
+        let sorting = Browser(defaults: leavingDefaults, samples: nil, moveToTrash: moveToBin)
         sorting.open(album)
         try await waitForListing(sorting)
         let shots = sorting.photos
         expect(!sorting.canTrash([]) && !sorting.canTrash([album.appendingPathComponent("Elsewhere.jpg")]), "only listed photos go to the Trash")
         sorting.select(shots[1])
-        try await sorting.trash([shots[1]])
+        let firstTrashed = await sorting.trash([shots[1]])
+        expect(firstTrashed.done.count == 1 && firstTrashed.failure == nil, "the Trash reports where the photo went")
         try await waitFor { sorting.photos.count == 3 }
         expect(sorting.selected == [shots[2]] && sorting.active == shots[2], "after a removal the next photo is selected")
         sorting.select(shots[3], modifiers: [.command])
-        try await sorting.trash([shots[2], shots[3]])
+        _ = await sorting.trash([shots[2], shots[3]])
         try await waitFor { sorting.photos.count == 1 }
         expect(sorting.selected == [shots[0]], "removing the last photos selects the one before them")
         expect(!files.fileExists(atPath: shots[3].path) && files.fileExists(atPath: shots[0].path), "only the chosen photos are removed")

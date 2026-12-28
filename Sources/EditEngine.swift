@@ -262,17 +262,16 @@ actor EditEngine {
         return target
     }
 
-    /// Writes the photo in another format or size. The pixels keep their color space and the orientation is applied.
-    /// With `replacingSource` the result takes the place of the source file in one step. Otherwise the destination
-    /// must be a new file, as with an exported copy.
+    /// Writes the photo in another format or size to a new file. The pixels keep their color space and
+    /// the orientation is applied. An existing file is never replaced.
     @discardableResult
-    func convert(_ url: URL, to destination: URL, _ conversion: PhotoConversion, replacingSource: Bool = false) throws -> URL {
+    func convert(_ url: URL, to destination: URL, _ conversion: PhotoConversion) throws -> URL {
         let url = url.standardizedFileURL
         guard destination.isFileURL, !destination.hasDirectoryPath, !destination.lastPathComponent.isEmpty,
               (0...1).contains(conversion.quality), conversion.longEdge.map({ $0 > 0 }) ?? true else {
             throw EditEngineError.invalidDestination
         }
-        guard (url == destination.standardizedFileURL) == replacingSource else { throw EditEngineError.destinationExists }
+        guard url != destination.standardizedFileURL else { throw EditEngineError.destinationExists }
         try Task.checkCancellation()
 
         let requestedParent = destination.deletingLastPathComponent()
@@ -311,11 +310,7 @@ actor EditEngine {
         guard currentParent.path == parent.path, staging.isIn(currentParent) else { throw EditEngineError.invalidDestination }
         try input.verifyVersion(at: url)
         try Task.checkCancellation()
-        if replacingSource {
-            try staging.replace(destination.lastPathComponent)
-        } else {
-            try staging.publish(as: destination.lastPathComponent)
-        }
+        try staging.publish(as: destination.lastPathComponent)
         return parent.appendingPathComponent(destination.lastPathComponent, isDirectory: false)
     }
 
@@ -524,11 +519,6 @@ private final class EditExportStaging {
             if code == EEXIST { throw EditEngineError.destinationExists }
             throw Self.posixError(code)
         }
-    }
-
-    /// Puts the staged file in the place of an existing one in a single step, so a reader sees the old file or the new one.
-    func replace(_ filename: String) throws {
-        guard renameat(directory, Self.imageName, parent, filename) == 0 else { throw Self.posixError() }
     }
 
     private static func isSameDirectory(_ descriptor: Int32, relativeTo parent: Int32, name: String) -> Bool {

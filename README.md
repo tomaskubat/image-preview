@@ -75,13 +75,21 @@ A rating is written to the photo file as the extended attribute `com.apple.metad
 
 These three commands are in the same context menu. Duplicate is unavailable for the bundled samples.
 
-- **Resize** offers Small (1024 px on the longer edge), Medium (2048 px) and Large (3840 px), or a custom width or height. Proportions are kept and a photo is never enlarged. Save the result as a new photo, or choose **Replace original** to overwrite the file after a confirmation. Replacing cannot be undone. The resized photo keeps its format when Image Preview can write it (JPEG, PNG, HEIC, TIFF). Otherwise it is saved as a JPEG copy.
+- **Resize** offers Small (1024 px on the longer edge), Medium (2048 px) and Large (3840 px), or a custom width or height. Proportions are kept and a photo is never enlarged. Save the result as a new photo, or choose **Replace original**. After a confirmation the resized photo takes the place of the original, and the original moves to the Trash. The resized photo keeps its format when Image Preview can write it (JPEG, PNG, HEIC, TIFF). Otherwise it is saved as a JPEG copy.
 - **Export** writes a copy as JPEG, PNG, HEIC or TIFF. JPEG and HEIC take a quality setting. Camera, date and location data are included unless you turn the option off. JPEG turns transparent areas white.
 - **Duplicate** copies the photo next to itself as `Name copy`, with its rating, and selects the copy.
 
 Resize and Export keep the color space of the photo and apply its orientation to the pixels. A new file never replaces an existing one.
 
-**Move to Trash** in the context menu, or the Delete key in the grid, moves the selected photos to the Trash after a confirmation. Finder can put them back. The bundled samples stay.
+**Move to Trash** in the context menu, or the Delete key in the grid, moves the selected photos to the Trash after a confirmation. Undo or Finder can put them back. The bundled samples stay.
+
+### Several photos at once
+
+Select photos with ⌘ or ⇧ and right-click one of them. Resize, Export, Duplicate, Rename, Move To and Move to Trash then cover the whole selection, and the menu names the count. Resize and Export ask for one folder for the results, or replace the originals. **Rename N Photos…** gives the photos one name and a running number in the order of the grid, such as `Trip 01`, `Trip 02`. Dragging a selected photo onto a folder in the sidebar moves the selection. A banner shows the progress with a Stop button. A photo that cannot be processed is skipped, and the first reason is reported at the end.
+
+### Undo
+
+**Edit > Undo** (⌘Z) takes back the last move, rename, Trash, duplicate, export or replaced original, and **Redo** (⇧⌘Z) repeats it. Undo puts trashed photos back where they were and sends files the command created to the Trash. The steps are kept until the window closes. If files changed in the meantime and a step cannot be taken back in full, the app says so and forgets the earlier steps.
 
 ## Edit a copy
 

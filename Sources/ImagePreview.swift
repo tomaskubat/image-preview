@@ -152,8 +152,12 @@ struct BrowserWindow: View {
     @State private var openTarget = PhotoOpenTarget()
     @AppStorage("thumbnailWidth") private var thumbnailWidth = 162.0
     @State private var photoSheet: PhotoSheet?
-    @State private var photoNotice: PhotoNotice?
+    @State private var files = PhotoFileActions()
+    @Environment(\.undoManager) private var undoManager
     @State private var pendingExport: URL?
+    /// A command chosen in a sheet. It starts once the sheet is gone, so its result is never shown over the sheet.
+    @State private var pendingWork: PendingWork?
+    @State private var pendingMove: PendingMove?
     @State private var confirmingLocation: (prompt: PhotoFilePrompt, name: String)?
     @State private var locationBusy = false
     @State private var pendingTrash: [URL] = []
@@ -242,6 +246,11 @@ struct BrowserWindow: View {
             if let photoOpen { PhotoOpenWindowBridge(delegate: photoOpen, target: openTarget) }
             EditCommandScope(browser: browser, canPresent: canPresentPhotoSheet, actions: actions)
         }
+        .overlay(alignment: .bottom) { FileProgressBanner(files: files) }
+        .onChange(of: undoManager, initial: true) { _, manager in
+            files.browser = browser
+            files.undoManager = manager
+        }
         .navigationTitle(browser.viewedPhoto?.lastPathComponent ?? browser.folder.map(browser.folderName) ?? "Image Preview")
         .onChange(of: openTarget.photos, initial: true) { _, _ in openRequestedPhotos() }
         .onChange(of: canPresentPhotoSheet) { _, _ in openRequestedPhotos() }
@@ -264,21 +273,26 @@ struct BrowserWindow: View {
                 }
             case let .edit(photo):
                 PhotoEditor(url: photo) { pendingExport = $0 }
-            case let .resize(photo):
-                let rating = browser.rating(of: photo)
-                PhotoResizeSheet(photo: photo, onExport: { pendingExport = $0 }) { replaced in
-                    Task { await browser.didReplace(replaced, rating: rating) }
+            case let .resize(photos):
+                PhotoResizeSheet(photos: photos) { request in
+                    pendingWork = PendingWork { files.convert(request, name: "Resize", progress: "Resizing") }
                 }
-            case let .export(photo):
-                PhotoExportSheet(photo: photo) { pendingExport = $0 }
+            case let .export(photos):
+                PhotoExportSheet(photos: photos) { request in
+                    pendingWork = PendingWork { files.convert(request, name: "Export", progress: "Exporting") }
+                }
+            case let .rename(photos):
+                PhotoBatchRenameSheet(photos: photos) { base, start in
+                    pendingWork = PendingWork { files.rename(photos, base: base, start: start) }
+                }
             }
         }
         .alert(photoNotice?.title ?? "Photo Action Failed", isPresented: Binding(
             get: { photoNotice != nil },
             set: { if !$0 { photoNotice = nil } }
         ), presenting: photoNotice) { notice in
-            if case let .exported(copy) = notice {
-                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([copy]) }
+            if let revealed = notice.revealed {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([revealed]) }
                 Button("Done", role: .cancel) {}
             } else {
                 Button("OK", role: .cancel) {}
@@ -293,7 +307,18 @@ struct BrowserWindow: View {
             Button("Move to Trash", role: .destructive) { trash(pendingTrash) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("You can put \(pendingTrash.count == 1 ? "it" : "them") back from the Trash in Finder.")
+            Text("Undo or Finder can put \(pendingTrash.count == 1 ? "it" : "them") back from the Trash.")
+        }
+        .confirmationDialog(
+            "Move \(pendingMove?.photos.count ?? 0) photos to “\(pendingMove.map { browser.folderName($0.folder) } ?? "")”?",
+            isPresented: Binding(get: { pendingMove != nil }, set: { if !$0 { pendingMove = nil } }),
+            titleVisibility: .visible, presenting: pendingMove
+        ) { move in
+            Button("Move") {
+                files.move(move.photos, to: move.folder)
+                keyboardFocus = true
+            }
+            Button("Cancel", role: .cancel) {}
         }
         .task(id: browser.loading) {
             // A folder that lists within a moment replaces the grid directly, without a spinner in between.
@@ -477,7 +502,19 @@ struct BrowserWindow: View {
 
     private var canPresentPhotoSheet: Bool {
         photoSheet == nil && photoNotice == nil && pendingExport == nil && confirmingLocation == nil && !locationBusy
-            && pendingTrash.isEmpty
+            && pendingTrash.isEmpty && pendingMove == nil && pendingWork == nil && !files.isBusy
+    }
+
+    /// What the window tells the user about a command on files. The commands themselves report here too.
+    private var photoNotice: PhotoNotice? {
+        get { files.notice }
+        nonmutating set { files.notice = newValue }
+    }
+
+    /// The photos a command from the context menu covers: the selection when the photo is part of one.
+    private func targets(of photo: URL) -> [URL] {
+        guard browser.session == nil, browser.selected.count > 1, browser.selected.contains(photo) else { return [photo] }
+        return browser.photos.filter(browser.selected.contains)
     }
 
     private func openRequestedPhotos() {
@@ -509,34 +546,31 @@ struct BrowserWindow: View {
     }
 
     private func trash(_ photos: [URL]) {
-        locationBusy = true
-        Task {
-            defer { locationBusy = false }
-            do {
-                try await browser.trash(photos)
-            } catch {
-                photoNotice = .failure(error.localizedDescription)
-            }
-            keyboardFocus = true
-        }
+        files.trash(photos)
+        keyboardFocus = true
     }
 
-    /// Copies the photo next to itself, with its rating. The grid shows the copy and selects it.
-    private func duplicatePhoto(_ photo: URL) {
-        guard canEditPhoto(photo) else { return }
-        let rating = browser.rating(of: photo)
-        locationBusy = true
-        Task {
-            defer { locationBusy = false }
-            do {
-                let copy = try await EditEngine.shared.duplicate(photo)
-                if rating != .unrated { try? await browser.setRating(rating, for: copy) }
-                browser.didDuplicate(as: copy)
-                keyboardFocus = true
-            } catch {
-                photoNotice = .failure(error.localizedDescription)
-            }
-        }
+    /// Copies the photos next to themselves, with their ratings. The grid shows the copies and selects the last.
+    private func duplicate(_ photos: [URL]) {
+        guard canPresentPhotoSheet, photos.allSatisfy(browser.canEdit) else { return }
+        files.duplicate(photos)
+        keyboardFocus = true
+    }
+
+    /// Asks for a folder and moves the selection there. Choosing the folder is the confirmation, and Undo takes it back.
+    private func moveSelection(_ photos: [URL]) {
+        guard canPresentPhotoSheet, browser.canMove(photos) else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Move \(photos.count) Photos To Folder"
+        panel.prompt = "Move"
+        panel.directoryURL = photos[0].deletingLastPathComponent()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        files.move(photos, to: destination)
+        keyboardFocus = true
     }
 
     private func showPhotoInfo(_ photo: URL) {
@@ -573,7 +607,11 @@ struct BrowserWindow: View {
 
     /// A photo dropped on a folder in the sidebar. It asks for the same confirmation as Move To.
     private func requestMove(of photo: URL, to destination: URL) {
-        prepareLocationChange(for: photo) { .move($0, to: destination) }
+        let photos = targets(of: photo)
+        guard photos.count > 1 else { return prepareLocationChange(for: photo) { .move($0, to: destination) } }
+        // A photo dragged out of a selection takes the selection with it.
+        guard canPresentPhotoSheet, browser.canMove(photos) else { return }
+        pendingMove = PendingMove(photos: photos, folder: destination)
     }
 
     private func prepareLocationChange(for photo: URL, prompt: @escaping (PhotoFileSelection) -> PhotoFilePrompt?) {
@@ -598,16 +636,15 @@ struct BrowserWindow: View {
             browser.didExportCopy(copy)
             photoNotice = .exported(copy)
         }
+        if let work = pendingWork {
+            pendingWork = nil
+            work.start()
+        }
         guard let confirmation = confirmingLocation else { return }
         confirmingLocation = nil
-        locationBusy = true
-        Task {
-            defer { locationBusy = false }
-            do {
-                try await browser.confirmLocationChange(confirmation.prompt, name: confirmation.name)
-            } catch {
-                photoNotice = .failure(error.localizedDescription)
-            }
+        switch confirmation.prompt {
+        case let .rename(selection): files.rename(selection.url, to: confirmation.name, expecting: selection)
+        case let .move(selection, destination): files.move([selection.url], to: destination, expecting: selection)
         }
     }
 
@@ -626,13 +663,17 @@ struct BrowserWindow: View {
         let edit = PhotoContextMenuItem("Edit") { editPhoto(photo) }
         edit.isEnabled = canEditPhoto(photo)
         menu.addItem(edit)
-        let resize = PhotoContextMenuItem("Resize") { if canEditPhoto(photo) { photoSheet = .resize(photo) } }
-        let export = PhotoContextMenuItem("Export") { if canEditPhoto(photo) { photoSheet = .export(photo) } }
-        let duplicate = PhotoContextMenuItem("Duplicate") { duplicatePhoto(photo) }
-        resize.isEnabled = edit.isEnabled
-        export.isEnabled = edit.isEnabled
+        // Resize, Export, Duplicate, Rename, Move and Trash cover the whole selection when the clicked photo is part of one.
+        let chosen = targets(of: photo)
+        let many = chosen.count > 1 ? " \(chosen.count) Photos" : ""
+        let canConvert = canPresentPhotoSheet && chosen.allSatisfy(browser.canEdit)
+        let resize = PhotoContextMenuItem("Resize" + many) { if canConvert { photoSheet = .resize(chosen) } }
+        let export = PhotoContextMenuItem("Export" + many) { if canConvert { photoSheet = .export(chosen) } }
+        let duplicate = PhotoContextMenuItem("Duplicate" + many) { duplicate(chosen) }
+        resize.isEnabled = canConvert
+        export.isEnabled = canConvert
         // A sample lives inside the app, where no file is written.
-        duplicate.isEnabled = edit.isEnabled && !EditExportLocation.current.isProtectedDirectory(photo.deletingLastPathComponent())
+        duplicate.isEnabled = canConvert && !EditExportLocation.current.isProtectedDirectory(photo.deletingLastPathComponent())
         menu.addItem(resize)
         menu.addItem(export)
         menu.addItem(duplicate)
@@ -651,19 +692,25 @@ struct BrowserWindow: View {
         ratingItem.submenu = ratingMenu
         menu.addItem(ratingItem)
         menu.addItem(.separator())
-        let rename = PhotoContextMenuItem("Rename…") { requestLocationChange(for: photo, isMove: false) }
-        let move = PhotoContextMenuItem("Move To…") { requestLocationChange(for: photo, isMove: true) }
-        rename.isEnabled = canChangeLocation(of: photo)
+        let rename: PhotoContextMenuItem
+        let move: PhotoContextMenuItem
+        if chosen.count > 1 {
+            rename = PhotoContextMenuItem("Rename\(many)…") { if canPresentPhotoSheet { photoSheet = .rename(chosen) } }
+            move = PhotoContextMenuItem("Move\(many) To…") { moveSelection(chosen) }
+            rename.isEnabled = canPresentPhotoSheet && browser.canMove(chosen)
+        } else {
+            rename = PhotoContextMenuItem("Rename…") { requestLocationChange(for: photo, isMove: false) }
+            move = PhotoContextMenuItem("Move To…") { requestLocationChange(for: photo, isMove: true) }
+            rename.isEnabled = canChangeLocation(of: photo)
+        }
         move.isEnabled = rename.isEnabled
         menu.addItem(rename)
         menu.addItem(move)
         menu.addItem(.separator())
-        // The command covers the whole selection when the clicked photo is part of one.
-        let doomed = browser.photos.filter(browser.selected.contains)
-        let trash = PhotoContextMenuItem(doomed.count > 1 ? "Move \(doomed.count) Photos to Trash" : "Move to Trash") {
-            requestTrash(doomed)
+        let trash = PhotoContextMenuItem(chosen.count > 1 ? "Move \(chosen.count) Photos to Trash" : "Move to Trash") {
+            requestTrash(chosen)
         }
-        trash.isEnabled = canPresentPhotoSheet && browser.canTrash(doomed)
+        trash.isEnabled = canPresentPhotoSheet && browser.canTrash(chosen)
         menu.addItem(trash)
         return menu
     }
@@ -1221,39 +1268,59 @@ private struct PhotoCommands: Commands {
     }
 }
 
-private enum PhotoNotice {
-    case failure(String)
-    case exported(URL)
-
-    var title: String {
-        switch self {
-        case .failure: "Photo Action Failed"
-        case .exported: "Copy Exported"
-        }
-    }
-
-    var message: String {
-        switch self {
-        case let .failure(message): message
-        case let .exported(copy): copy.path
-        }
-    }
-}
-
 private enum PhotoSheet: Identifiable {
     case info(URL)
     case location(PhotoFilePrompt)
     case edit(URL)
-    case resize(URL)
-    case export(URL)
+    case resize([URL])
+    case export([URL])
+    case rename([URL])
 
     var id: String {
         switch self {
         case let .info(url): "Info \(url.absoluteString)"
         case let .location(prompt): prompt.id
         case let .edit(url): "Edit \(url.absoluteString)"
-        case let .resize(url): "Resize \(url.absoluteString)"
-        case let .export(url): "Export \(url.absoluteString)"
+        case let .resize(photos): "Resize \(photos.count) \(photos[0].absoluteString)"
+        case let .export(photos): "Export \(photos.count) \(photos[0].absoluteString)"
+        case let .rename(photos): "Rename \(photos.count) \(photos[0].absoluteString)"
+        }
+    }
+}
+
+/// A command a sheet handed to the window, to start when the sheet has closed.
+private struct PendingWork {
+    let start: () -> Void
+}
+
+/// Photos dropped on a folder, waiting for the user's confirmation.
+private struct PendingMove {
+    let photos: [URL]
+    let folder: URL
+}
+
+/// Shows how far a command on several photos is, with a way to stop it. It is its own view,
+/// so each finished photo redraws this banner and not the window.
+private struct FileProgressBanner: View {
+    let files: PhotoFileActions
+
+    var body: some View {
+        if let progress = files.progress {
+            HStack(spacing: 10) {
+                ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
+                    .frame(width: 140)
+                Text("\(progress.title) \(min(progress.done + 1, progress.total)) of \(progress.total)")
+                    .monospacedDigit()
+                Button("Stop") { files.stop() }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: .capsule)
+            .overlay { Capsule().strokeBorder(.separator) }
+            .padding(.bottom, 40)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(progress.title) \(progress.done) of \(progress.total) photos")
         }
     }
 }

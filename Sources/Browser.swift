@@ -94,7 +94,9 @@ final class Browser {
     @ObservationIgnored private var launchFolder: URL?
     @ObservationIgnored private let disk = URL(fileURLWithPath: "/", isDirectory: true)
     @ObservationIgnored private let samples: URL?
-    @ObservationIgnored private let moveToTrash: @Sendable (URL) throws -> Void
+    @ObservationIgnored private let moveToTrash: @Sendable (URL) throws -> URL
+    @ObservationIgnored private var batchDepth = 0
+    @ObservationIgnored private var batchNeedsReload = false
     @ObservationIgnored private let watchesFolder: Bool
     @ObservationIgnored private var watcher: FolderWatcher?
     @ObservationIgnored private var watchedFolder: URL?
@@ -153,7 +155,12 @@ final class Browser {
         defaults: UserDefaults = .standard,
         samples: URL? = Bundle.main.resourceURL?.appendingPathComponent("Samples", isDirectory: true),
         organization: PhotoOrganization? = nil,
-        moveToTrash: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) },
+        moveToTrash: @escaping @Sendable (URL) throws -> URL = { photo in
+            var trashed: NSURL?
+            try FileManager.default.trashItem(at: photo, resultingItemURL: &trashed)
+            guard let trashed = trashed as URL? else { throw PhotoTrashError(message: "The Trash did not say where the file went.") }
+            return trashed
+        },
         watchesFolder: Bool = Browser.watchesFoldersByDefault
     ) {
         self.moveToTrash = moveToTrash
@@ -383,26 +390,128 @@ final class Browser {
         session == nil && !photos.isEmpty && photos.allSatisfy { photoIndices[$0] != nil && !isSample($0) }
     }
 
+    /// Whether a command may move or rename these photos together. The rules are those of the Trash.
+    func canMove(_ photos: [URL]) -> Bool { canTrash(photos) }
+
+    /// A file in the Trash and the place it was taken from, which is what putting it back needs.
+    struct TrashedFile: Sendable {
+        let original: URL
+        let trashed: URL
+    }
+
+    /// What a step on several files did, and the first reason one of them was left out.
+    struct FileOutcome<Item: Sendable>: Sendable {
+        var done: [Item] = []
+        var failure: String?
+    }
+
     /// Moves the photos to the Trash, where Finder can put them back. The grid then selects the photo that followed them.
-    func trash(_ doomed: [URL]) async throws {
-        guard canTrash(doomed), let folder else { return }
+    func trash(_ doomed: [URL]) async -> FileOutcome<TrashedFile> {
+        guard canTrash(doomed) else { return FileOutcome() }
         let gone = Set(doomed)
         let positions = doomed.compactMap { photoIndices[$0] }
         let following = positions.max().flatMap { last in photos[(last + 1)...].first { !gone.contains($0) } }
         let preceding = positions.min().flatMap { first in photos[..<first].last { !gone.contains($0) } }
-        let failure = await Task.detached(priority: .userInitiated) { [moveToTrash] () -> String? in
-            var failure: String?
+        return await trashFiles(doomed, selecting: (following ?? preceding)?.lastPathComponent)
+    }
+
+    /// Moves any files to the Trash, also ones the grid does not list, such as a copy that an undo takes back.
+    func trashFiles(_ doomed: [URL], selecting: String? = nil) async -> FileOutcome<TrashedFile> {
+        let outcome = await Task.detached(priority: .userInitiated) { [moveToTrash] in
+            var outcome = FileOutcome<TrashedFile>()
             for photo in doomed {
                 do {
-                    try moveToTrash(photo)
+                    outcome.done.append(TrashedFile(original: photo, trashed: try moveToTrash(photo)))
                 } catch {
-                    failure = failure ?? error.localizedDescription
+                    outcome.failure = outcome.failure ?? error.localizedDescription
                 }
             }
-            return failure
+            return outcome
         }.value
-        didChangeFiles(in: folder, selecting: (following ?? preceding)?.lastPathComponent)
-        if let failure { throw PhotoTrashError(message: failure) }
+        filesChanged(in: doomed.map { $0.deletingLastPathComponent() }, selecting: selecting)
+        return outcome
+    }
+
+    /// Puts files back where they were taken from. A place that is taken again is left alone.
+    func restore(_ files: [TrashedFile]) async -> FileOutcome<URL> {
+        let outcome = await Task.detached(priority: .userInitiated) {
+            var outcome = FileOutcome<URL>()
+            for file in files {
+                do {
+                    try FileManager.default.moveItem(at: file.trashed, to: file.original)
+                    outcome.done.append(file.original)
+                } catch {
+                    outcome.failure = outcome.failure ?? error.localizedDescription
+                }
+            }
+            return outcome
+        }.value
+        filesChanged(in: files.map { $0.original.deletingLastPathComponent() }, selecting: outcome.done.first?.lastPathComponent)
+        return outcome
+    }
+
+    /// Puts `replacement` in the place of `photo` and moves `photo` to the Trash. Returns where the photo went,
+    /// so the two can be swapped back. The photo stays if the replacement cannot take its place.
+    func replace(_ photo: URL, with replacement: URL) async throws -> TrashedFile {
+        let rating = rating(of: photo)
+        let displaced = try await Task.detached(priority: .userInitiated) { [moveToTrash] in
+            let trashed = try moveToTrash(photo)
+            do {
+                try FileManager.default.moveItem(at: replacement, to: photo)
+            } catch {
+                try? FileManager.default.moveItem(at: trashed, to: photo)
+                throw error
+            }
+            return TrashedFile(original: photo, trashed: trashed)
+        }.value
+        // The rating belongs to the photo, whichever file now stands for it.
+        if rating != .unrated { try? await setRating(rating, for: photo) }
+        listings.invalidate(under: photo.deletingLastPathComponent())
+        photoRevision += 1
+        return displaced
+    }
+
+    /// Moves or renames a photo. Its rating goes with it and other windows hear of the change.
+    /// `expecting` is the file as the user saw it when confirming. A file that changed since is left alone.
+    func relocate(_ photo: URL, to destination: URL, expecting: PhotoFileSelection? = nil) async throws {
+        let selection: PhotoFileSelection
+        if let expecting {
+            selection = expecting
+        } else {
+            selection = try await organization.selectFile(photo)
+        }
+        let folder = destination.deletingLastPathComponent()
+        let change: PhotoLocationChange
+        if organizationPath(photo.deletingLastPathComponent()) == organizationPath(folder) {
+            change = try await organization.rename(selection, to: PhotoFileSelection.nameStem(of: destination), origin: organizationOrigin)
+        } else {
+            guard photo.lastPathComponent == destination.lastPathComponent else { throw PhotoOrganizationError.unavailable }
+            change = try await organization.move(selection, to: folder, origin: organizationOrigin)
+        }
+        await applyOrganizationChange(.location(change))
+    }
+
+    /// Runs a step on many files and reads the folder once at its end, not after each file.
+    func batch<Result>(_ work: () async throws -> Result) async rethrows -> Result {
+        batchDepth += 1
+        defer {
+            batchDepth -= 1
+            if batchDepth == 0, batchNeedsReload, let folder {
+                batchNeedsReload = false
+                loadedFolder = nil
+                pendingSelection = nil
+                open(folder, record: false, force: true)
+            }
+        }
+        return try await work()
+    }
+
+    /// Files appeared or went away in these folders. The grid is read again if it shows one of them.
+    func filesChanged(in directories: [URL], selecting: String? = nil) {
+        var seen: Set<String> = []
+        for directory in directories where seen.insert(organizationPath(directory)).inserted {
+            didChangeFiles(in: directory, selecting: selecting)
+        }
     }
 
     /// Reads the open folder again after files in `directory` changed. The selection is kept,
@@ -494,13 +603,6 @@ final class Browser {
         if !change.modified.isEmpty, photos.contains(where: { change.modified.contains($0.lastPathComponent) }) {
             photoRevision += 1
         }
-    }
-
-    /// A photo whose file was written anew in its place. A rating belongs to the file it was given to,
-    /// so it is given again to the new one, and every view of the photo is drawn from the new file.
-    func didReplace(_ photo: URL, rating: PhotoRating) async {
-        if rating != .unrated { try? await setRating(rating, for: photo) }
-        photoRevision += 1
     }
 
     func open(_ directory: URL, record: Bool = true, force: Bool = false, keepViewer: Bool = false) {
@@ -941,6 +1043,12 @@ final class Browser {
 
         var viewer = session
         if isRename, viewer?.isExternal == false { viewer?.relocate(oldPhoto, to: newPhoto) }
+        if batchDepth > 0 {
+            // A step on many files reads the folder once, when it ends.
+            session = viewer
+            batchNeedsReload = true
+            return
+        }
         loadedFolder = nil
         pendingSelection = nil
         open(folder, record: false, force: true)
