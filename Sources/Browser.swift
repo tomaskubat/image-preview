@@ -35,6 +35,13 @@ final class Browser {
     private var openedPhotoRatings = FolderRatings()
     private var allPhotos: [URL] = []
     private var ascending: Bool
+    private(set) var sort: PhotoSort
+    /// The photos of the loaded folder in name order, as the listing gives them.
+    @ObservationIgnored private var listedPhotos: [URL] = []
+    /// The last ordering that was computed, so a return to that folder needs no second pass over its files.
+    @ObservationIgnored private var orderMemo: (folder: URL, sort: PhotoSort, listed: [URL], ordered: [URL])?
+    @ObservationIgnored private var sortRequest: Task<Void, Never>?
+    @ObservationIgnored private let sortWork = BrowserWork(name: "Image Preview sorting", concurrency: 1, qualityOfService: .userInitiated)
     private var diskName = "Startup Disk"
     private var volumeNames: [URL: String] = [:]
     private var revealedChildren: [URL: URL] = [:]
@@ -115,6 +122,7 @@ final class Browser {
         let selection: Selection?
         let ascending: Bool
         let showHidden: Bool
+        var sort: PhotoSort?
     }
 
     var canGoBack: Bool { historyIndex > 0 }
@@ -140,6 +148,7 @@ final class Browser {
 
         let restored = defaults?.data(forKey: Self.stateKey).flatMap { try? JSONDecoder().decode(WindowState.self, from: $0) }
         ascending = restored?.ascending ?? true
+        sort = restored?.sort ?? .name
         showHidden = restored?.showHidden ?? false
         roots = [disk] + [self.samples].compactMap { $0 }
         favorites = (defaults?.stringArray(forKey: Self.favoritesKey) ?? []).map { folderURL(URL(fileURLWithPath: $0)) }
@@ -398,9 +407,12 @@ final class Browser {
             let result = await listings.read(folder, includeHidden: includeHidden, force: true)
             guard !Task.isCancelled, let self, self.loadedFolder == folder,
                   case let .success(contents) = result else { return }
+            let ordered = await self.order(contents.photos, in: folder)
+            guard !Task.isCancelled, self.loadedFolder == folder else { return }
             let selection = self.currentSelection
             self.children[folder] = contents.folders
-            self.allPhotos = self.ascending ? contents.photos : contents.photos.reversed()
+            self.listedPhotos = contents.photos
+            self.allPhotos = self.ascending ? ordered : ordered.reversed()
             let matching = self.filteredPhotos
             let target = self.pendingSelection.flatMap { name in matching.first { $0.lastPathComponent == name } }
             let changed = matching != self.photos
@@ -471,6 +483,8 @@ final class Browser {
         loading = true
         folderError = nil
         allPhotos = []
+        listedPhotos = []
+        sortRequest?.cancel()
         folderRatings = ratingMemories[url] ?? FolderRatings()
         ratingFilter = ratingFilters[url] ?? .all
         ratingError = nil
@@ -488,9 +502,10 @@ final class Browser {
         photoRevision += 1
         let includeHidden = showHidden
         // A folder whose listing is still in memory is shown in this same update, with no loading state in between.
-        if !force, ratingFilter == .all, let contents = listings.cached(url, includeHidden: includeHidden) {
+        if !force, ratingFilter == .all, let contents = listings.cached(url, includeHidden: includeHidden),
+           let ordered = knownOrder(of: contents.photos, in: url) {
             launchFolder = nil
-            show(contents, in: url)
+            show(contents, ordered: ordered, in: url)
             folderRequest = Task { [weak self] in await self?.reloadRatings(for: url) }
             return
         }
@@ -501,20 +516,22 @@ final class Browser {
             self.launchFolder = nil
             switch result {
             case let .success(contents):
+                let ordered = await self.order(contents.photos, in: url)
+                guard !Task.isCancelled else { return }
                 if self.ratingFilter == .all {
                     // Ratings normally arrive together with the photos, so badges and stars do not pop in after
                     // the grid. A ratings store that takes longer must not hold the photos back.
                     let ratings = Task { await self.reloadRatings(for: url) }
                     await self.wait(for: ratings, atMost: .milliseconds(100))
                     guard !Task.isCancelled else { return }
-                    self.show(contents, in: url)
+                    self.show(contents, ordered: ordered, in: url)
                 } else {
                     // A rating filter cannot list anything without ratings.
                     repeat {
                         await self.reloadRatings(for: url)
                         guard !Task.isCancelled else { return }
                     } while self.ratingFilter != .all && !self.hasRatingSnapshot
-                    self.show(contents, in: url)
+                    self.show(contents, ordered: ordered, in: url)
                     if !self.hasRatingSnapshot { await self.reloadRatings(for: url) }
                 }
             case let .failure(error):
@@ -544,12 +561,48 @@ final class Browser {
         revealedChildren = Dictionary(uniqueKeysWithValues: zip(path, path.dropFirst()))
     }
 
-    private func show(_ contents: FolderContents, in url: URL) {
+    /// The photos in the chosen order when no file has to be read for it: by name, or as ordered a moment ago.
+    private func knownOrder(of listed: [URL], in folder: URL) -> [URL]? {
+        if sort == .name { return listed }
+        guard let memo = orderMemo, memo.folder == folder, memo.sort == sort, memo.listed == listed else { return nil }
+        return memo.ordered
+    }
+
+    private func order(_ listed: [URL], in folder: URL) async -> [URL] {
+        if let known = knownOrder(of: listed, in: folder) { return known }
+        let sort = sort
+        guard let ordered = await sortWork.run({ isCancelled in PhotoOrdering.order(listed, by: sort, isCancelled: isCancelled) }) else {
+            return listed
+        }
+        orderMemo = (folder, sort, listed, ordered)
+        return ordered
+    }
+
+    func setSort(_ value: PhotoSort) {
+        guard value != sort else { return }
+        sort = value
+        saveState()
+        guard let folder = loadedFolder else { return }
+        let listed = listedPhotos
+        sortRequest?.cancel()
+        sortRequest = Task { [weak self] in
+            guard let self else { return }
+            let ordered = await self.order(listed, in: folder)
+            guard !Task.isCancelled, self.loadedFolder == folder, self.sort == value, self.listedPhotos == listed else { return }
+            self.allPhotos = self.ascending ? ordered : ordered.reversed()
+            self.lastGridClick = nil
+            self.replacePhotos(self.filteredPhotos)
+            self.scrollTarget = self.active
+        }
+    }
+
+    private func show(_ contents: FolderContents, ordered: [URL], in url: URL) {
         children[url] = contents.folders
         revealInTree(url)
         loadedFolder = url
         watch(url)
-        allPhotos = ascending ? contents.photos : contents.photos.reversed()
+        listedPhotos = contents.photos
+        allPhotos = ascending ? ordered : ordered.reversed()
         let reveal = openedPhotoReveal?.selection
         openedPhotoReveal = nil
         if let reveal {
@@ -824,7 +877,7 @@ final class Browser {
         let opened = session.flatMap { $0.isExternal ? openedPhotoLocation($0.current, selected: $0.returningSelection) : nil }
         let state = WindowState(
             folder: opened?.folder ?? folder, selection: opened?.selection ?? folder.flatMap { memories[$0] },
-            ascending: ascending, showHidden: showHidden
+            ascending: ascending, showHidden: showHidden, sort: sort
         )
         if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: Self.stateKey) }
     }

@@ -232,6 +232,41 @@ struct BrowserTests {
         expect(sorting.selected.map(\.lastPathComponent) == ["A copy.jpg"] && sorting.active?.lastPathComponent == "A copy.jpg",
                "a duplicate is selected, also when its path is spelled another way")
 
+        // Sorting: C is the largest and the oldest, A the newest, and B has another extension.
+        let sortable = fixture.appendingPathComponent("Sortable", isDirectory: true)
+        try files.createDirectory(at: sortable, withIntermediateDirectories: false)
+        for (name, size, age) in [("A.jpg", 20, 100.0), ("B.png", 10, 200.0), ("C.jpg", 30, 300.0)] {
+            let file = sortable.appendingPathComponent(name)
+            try Data(count: size).write(to: file)
+            try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: file.path)
+        }
+        let sorter = Browser(defaults: leavingDefaults, samples: nil)
+        sorter.open(sortable)
+        try await waitForListing(sorter)
+        func names() -> [String] { sorter.photos.map(\.lastPathComponent) }
+        expect(sorter.sort == .name && names() == ["A.jpg", "B.png", "C.jpg"], "photos start in name order")
+        sorter.select(sorter.photos[1])
+        sorter.setSort(.size)
+        try await waitFor { names() == ["B.png", "A.jpg", "C.jpg"] }
+        expect(sorter.selected.map(\.lastPathComponent) == ["B.png"], "sorting keeps the selection")
+        sorter.setSort(.dateModified)
+        try await waitFor { names() == ["C.jpg", "B.png", "A.jpg"] }
+        sorter.setAscending(false)
+        expect(names() == ["A.jpg", "B.png", "C.jpg"], "newest first reverses the date order")
+        sorter.setAscending(true)
+        sorter.setSort(.kind)
+        try await waitFor { names() == ["A.jpg", "C.jpg", "B.png"] }
+        try Data(count: 5).write(to: sortable.appendingPathComponent("D.jpg"))
+        sorter.refresh()
+        try await waitForListing(sorter)
+        expect(names() == ["A.jpg", "C.jpg", "D.jpg", "B.png"], "a refresh keeps the chosen order")
+        sorter.saveState()
+        let resorted = Browser(defaults: leavingDefaults, samples: nil)
+        try await waitForListing(resorted)
+        expect(resorted.sort == .kind && resorted.photos.map(\.lastPathComponent) == names(), "restart restores the sort key")
+        resorted.setSort(.name)
+        resorted.saveState()
+
         let watched = fixture.appendingPathComponent("Watched", isDirectory: true)
         try files.createDirectory(at: watched, withIntermediateDirectories: false)
         try Data().write(to: watched.appendingPathComponent("One.jpg"))

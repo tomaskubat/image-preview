@@ -321,12 +321,17 @@ struct BrowserWindow: View {
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Menu {
-                        Picker("Sort by Name", selection: Binding(
+                        Picker("Sort By", selection: Binding(get: { browser.sort }, set: { browser.setSort($0) })) {
+                            ForEach(PhotoSort.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.inline)
+                        Picker("Order", selection: Binding(
                             get: { browser.showingAscending }, set: { browser.setAscending($0) }
                         )) {
-                            Text("Name A to Z").tag(true)
-                            Text("Name Z to A").tag(false)
+                            Text(browser.sort.directions.ascending).tag(true)
+                            Text(browser.sort.directions.descending).tag(false)
                         }
+                        .pickerStyle(.inline)
                     } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }
                     .help("Sort photos")
                     PhotoRatingFilterMenu(filter: Binding(get: { browser.ratingFilter }, set: browser.setRatingFilter))

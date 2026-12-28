@@ -208,6 +208,9 @@ struct OrganizationTests {
                "metadata without EXIF")
         expect(noExif?.summary == "\(plain.pathExtension.uppercased()) · 8 × 4", "an upright photo reports its stored size")
 
+        let byDate = PhotoOrdering.order([plain, photo].sorted { $0.lastPathComponent < $1.lastPathComponent }, by: .dateTaken)
+        expect(byDate?.first == photo, "a photo taken in 2024 comes before one whose file was just created")
+
         // HEIC is what Apple Photos exports. The name carries an upper-case extension, as cameras write it.
         let exports = try directory("Photos Export", in: source.deletingLastPathComponent())
         let heic = exports.appendingPathComponent("IMG_0001.HEIC")
