@@ -300,6 +300,22 @@ struct BrowserTests {
         finder.setSearch("beach")
         try await waitFor { !finder.searchRunning && found().count == 3 }
         expect(found() == ["BEACH copy.jpg", "Beach Sunrise.jpg", "beach_sunset.HEIC"], "matches come from every subfolder in name order")
+        // A file that appears in a subfolder joins the results. Until the names are read again, the results,
+        // the selection and the grid stay as they are.
+        finder.select(finder.photos[1])
+        let kept = finder.active
+        try Data().write(to: library.appendingPathComponent("2024/Trip/Beach walk.jpg"))
+        finder.filesChanged(in: [library.appendingPathComponent("2024/Trip", isDirectory: true)])
+        var blanked = false
+        try await waitFor {
+            if finder.photos.isEmpty { blanked = true }
+            return finder.photos.count == 4
+        }
+        expect(!blanked && finder.active == kept && found().contains("Beach walk.jpg"),
+               "a change in a subfolder updates the results without emptying the grid")
+        try files.removeItem(at: library.appendingPathComponent("2024/Trip/Beach walk.jpg"))
+        finder.filesChanged(in: [library.appendingPathComponent("2024/Trip", isDirectory: true)])
+        try await waitFor { finder.photos.count == 3 }
         finder.setSearch("beach sun")
         try await waitFor { found() == ["Beach Sunrise.jpg", "beach_sunset.HEIC"] }
         finder.setSearch("plaz")

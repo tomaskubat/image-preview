@@ -129,11 +129,14 @@ struct EditEngineTests {
         try await waitForBrowser { browser.photos.count == 4 }
 
         // A numbered rename of the selection.
+        browser.select(photos[0])
+        browser.select(photos[3], modifiers: .shift)
         actions.rename(photos, base: "Trip", start: 9)
         try await settle()
         try expect(names() == ["Trip 09.jpg", "Trip 10.jpg", "Trip 11.jpg", "Trip 12.jpg"], "the selection is numbered with padded numbers: \(names())")
         try expect(undo.undoActionName == "Rename 4 Photos", "the rename is one step of Undo")
         try await waitForBrowser { browser.photos.map(\.lastPathComponent) == names() }
+        try expect(browser.selected.map(\.lastPathComponent).sorted() == names(), "the renamed photos stay selected: \(browser.selected.map(\.lastPathComponent).sorted())")
         undo.undo()
         try await settle()
         try expect(names() == original, "Undo gives every photo its name back: \(names())")

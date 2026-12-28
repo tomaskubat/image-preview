@@ -50,7 +50,23 @@ final class Browser {
     /// How many names match. The grid shows at most `searchLimit` of them.
     private(set) var searchTotal = 0
     private(set) var searchTruncated = false
-    private var searchRatings: [String: FolderRatings] = [:]
+    /// The ratings of search results by the path of the photo. Only rated photos are kept.
+    private var searchRatings: [String: PhotoRating] = [:]
+    /// The paths whose ratings have been read, rated or not.
+    @ObservationIgnored private var searchRatingsRead: Set<String> = []
+    @ObservationIgnored private var searchRatingsTask: Task<Void, Never>?
+    /// Reads the names again after files changed under the open folder. One walk runs at a time.
+    @ObservationIgnored private var indexRefresh: Task<Void, Never>?
+    @ObservationIgnored private var indexWalkStarted = false
+    @ObservationIgnored private var indexRefreshAgain = false
+    @ObservationIgnored private var indexWalkTime = Duration.zero
+    @ObservationIgnored private var ratingsTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshRunning = false
+    @ObservationIgnored private var refreshAgain = false
+    @ObservationIgnored private var refreshAgainSelecting: String?
+    @ObservationIgnored private var batchRemembered = false
+    @ObservationIgnored private var batchReplacements: [String: [URL: URL?]] = [:]
+    @ObservationIgnored private var samplePrefixes: [String] = []
     nonisolated static let searchLimit = 10_000
     @ObservationIgnored private var searchIndex: PhotoNameIndex?
     /// The grid holds search results at the moment, not the listing of the folder.
@@ -58,7 +74,27 @@ final class Browser {
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private let searchWork = BrowserWork(name: "Image Preview search", concurrency: 1, qualityOfService: .userInitiated)
 
-    var isSearching: Bool { !PhotoNameIndex.tokens(searchText).isEmpty }
+    /// Stored, so the views that only ask whether a search is shown are not redrawn on every keystroke.
+    private(set) var isSearching = false
+
+    private func setSearchText(_ text: String) {
+        searchText = text
+        let searching = !PhotoNameIndex.tokens(text).isEmpty
+        if searching != isSearching { isSearching = searching }
+    }
+
+    /// Forgets what a search read once it is no longer shown. A large index is given back as well.
+    private func endSearch() {
+        searchTask?.cancel()
+        searchRatingsTask?.cancel()
+        searchRunning = false
+        if !searchRatings.isEmpty { searchRatings = [:] }
+        searchRatingsRead = []
+        if let index = searchIndex, index.count > 200_000 {
+            index.cancel()
+            searchIndex = nil
+        }
+    }
     @ObservationIgnored private let sortWork = BrowserWork(name: "Image Preview sorting", concurrency: 1, qualityOfService: .userInitiated)
     private var diskName = "Startup Disk"
     private var volumeNames: [URL: String] = [:]
@@ -133,8 +169,14 @@ final class Browser {
         let anchor: URL?
         let gridLocation: GridLocation?
 
-        func replacing(_ source: URL, with destination: URL?) -> Selection {
-            func replacement(_ photo: URL) -> URL? { photo == source ? destination : photo }
+        func replacing(_ source: URL, with destination: URL?) -> Selection { replacing([source: destination]) }
+
+        /// Renames or drops many photos in one pass over the selection.
+        func replacing(_ changes: [URL: URL?]) -> Selection {
+            func replacement(_ photo: URL) -> URL? {
+                if let change = changes[photo] { return change }
+                return photo
+            }
             return Selection(
                 files: Set(files.compactMap(replacement)),
                 active: active.flatMap(replacement),
@@ -178,6 +220,16 @@ final class Browser {
         let defaults = testMode ? nil : defaults
         self.defaults = defaults
         self.samples = samples.map(folderURL)
+        if let samples = self.samples {
+            // Every spelling a path into the samples can have, worked out once.
+            var prefixes: Set<String> = []
+            for path in [organizationPath(samples), samples.path, samples.standardizedFileURL.path] {
+                let lower = path.lowercased().hasSuffix("/") ? path.lowercased() : path.lowercased() + "/"
+                prefixes.insert(lower)
+                if lower.hasPrefix("/private/") { prefixes.insert(String(lower.dropFirst("/private".count))) }
+            }
+            samplePrefixes = Array(prefixes)
+        }
         self.organization = organization ?? PhotoOrganization.shared(testMode: testMode)
 
         let restored = defaults?.data(forKey: Self.stateKey).flatMap { try? JSONDecoder().decode(WindowState.self, from: $0) }
@@ -532,11 +584,21 @@ final class Browser {
         batchDepth += 1
         defer {
             batchDepth -= 1
-            if batchDepth == 0, batchNeedsReload, let folder {
-                batchNeedsReload = false
-                loadedFolder = nil
-                pendingSelection = nil
-                open(folder, record: false, force: true)
+            if batchDepth == 0 {
+                // The remembered selections follow all the moved photos in one pass, not once per photo.
+                for (path, changes) in batchReplacements {
+                    for directory in Array(memories.keys) where organizationPath(directory) == path {
+                        memories[directory] = memories[directory]?.replacing(changes)
+                    }
+                }
+                batchReplacements = [:]
+                batchRemembered = false
+                if batchNeedsReload, let folder {
+                    batchNeedsReload = false
+                    loadedFolder = nil
+                    pendingSelection = nil
+                    open(folder, record: false, force: true)
+                }
             }
         }
         return try await work()
@@ -557,11 +619,10 @@ final class Browser {
         listings.invalidate(under: destination)
         LivePhotoBadges.shared.forget()
         if isSearching, loadedFolder != nil {
-            // The results may hold files of any subfolder, so they are searched again from a fresh index.
+            // The results may hold files of any subfolder. The names are read again, and the results stay
+            // on screen until the new ones are complete.
             if let selecting { pendingSelection = selecting }
-            searchIndex?.cancel()
-            searchIndex = nil
-            runSearch()
+            searchTreeChanged()
             return
         }
         guard let folder,
@@ -570,38 +631,103 @@ final class Browser {
         // The watcher may read the folder before this request does, so the photo to select waits
         // for whichever read lists it first.
         if let selecting { pendingSelection = selecting }
-        exportRefresh?.cancel()
+        // A read that is under way finishes, and one more follows it. Starting over on every event would
+        // never finish while files keep arriving, as during a long copy into the folder.
+        if refreshRunning {
+            refreshAgain = true
+            refreshAgainSelecting = selecting ?? refreshAgainSelecting
+            return
+        }
+        refreshRunning = true
         let includeHidden = showHidden
         let currentRequest = folderRequest
-        exportRefresh = Task { [weak self, listings] in
+        exportRefresh = Task { [weak self] in
             await currentRequest?.value
-            guard !Task.isCancelled else { return }
-            let result = await listings.read(folder, includeHidden: includeHidden, force: true)
-            guard !Task.isCancelled, let self, self.loadedFolder == folder,
-                  case let .success(contents) = result else { return }
-            let ordered = await self.order(contents.photos, in: folder)
-            guard !Task.isCancelled, self.loadedFolder == folder else { return }
-            let selection = self.currentSelection
-            self.children[folder] = contents.folders
-            self.listedPhotos = contents.photos
-            self.allPhotos = self.ascending ? ordered : ordered.reversed()
-            let matching = self.filteredPhotos
-            let target = self.pendingSelection.flatMap { name in matching.first { $0.lastPathComponent == name } }
-            let changed = matching != self.photos
-            if changed {
-                self.lastGridClick = nil
-                self.replacePhotos(matching)
-                if target == nil { self.restoreSelection(selection) }
+            await self?.readAgain(folder, includeHidden: includeHidden, selecting: selecting)
+            guard let self else { return }
+            self.refreshRunning = false
+            guard self.refreshAgain else { return }
+            let next = self.refreshAgainSelecting
+            self.refreshAgain = false
+            self.refreshAgainSelecting = nil
+            if !Task.isCancelled { self.didChangeFiles(in: folder, selecting: next) }
+        }
+    }
+
+    private func readAgain(_ folder: URL, includeHidden: Bool, selecting: String?) async {
+        guard !Task.isCancelled else { return }
+        let result = await listings.read(folder, includeHidden: includeHidden, force: true)
+        guard !Task.isCancelled, loadedFolder == folder, !isSearching, case let .success(contents) = result else { return }
+        let ordered = await order(contents.photos, in: folder)
+        guard !Task.isCancelled, loadedFolder == folder, !isSearching else { return }
+        let selection = currentSelection
+        children[folder] = contents.folders
+        listedPhotos = contents.photos
+        allPhotos = ascending ? ordered : ordered.reversed()
+        let matching = filteredPhotos
+        let target = pendingSelection.flatMap { name in matching.first { $0.lastPathComponent == name } }
+        let changed = matching != photos
+        if changed {
+            lastGridClick = nil
+            replacePhotos(matching)
+            if target == nil { restoreSelection(selection) }
+        }
+        if let target {
+            pendingSelection = nil
+            select(target)
+            scrollTarget = target
+        } else if selecting != nil, pendingSelection == selecting {
+            // The command's own read did not find its photo, so it is not coming.
+            pendingSelection = nil
+        }
+        if changed || target != nil { saveState() }
+    }
+
+    /// Files changed somewhere under the open folder. While a search is shown, the names are read again in the
+    /// background and swapped in when complete, so the results, the selection and the scroll position stay.
+    private func searchTreeChanged() {
+        guard isSearching, searchIndex != nil, let root = loadedFolder else {
+            // Nothing on screen comes from the index, so the next search simply reads the names again.
+            indexRefresh?.cancel()
+            indexRefresh = nil
+            searchIndex?.cancel()
+            searchIndex = nil
+            return
+        }
+        if indexRefresh != nil {
+            // A walk that has started may have passed the changed folder already, so another follows it.
+            if indexWalkStarted { indexRefreshAgain = true }
+            return
+        }
+        indexWalkStarted = false
+        indexRefreshAgain = false
+        let hidden = showHidden
+        // A tree that changes all the time, such as a home folder, is not walked back to back.
+        let pause = max(Duration.milliseconds(400), indexWalkTime * 2)
+        indexRefresh = Task { [weak self] in
+            try? await Task.sleep(for: pause)
+            guard !Task.isCancelled, let self else { return }
+            self.indexWalkStarted = true
+            let started = ContinuousClock.now
+            let fresh = PhotoNameIndex(root: root, includeHidden: hidden)
+            while !fresh.isComplete {
+                try? await Task.sleep(for: .milliseconds(40))
+                if Task.isCancelled {
+                    fresh.cancel()
+                    return
+                }
             }
-            if let target {
-                self.pendingSelection = nil
-                self.select(target)
-                self.scrollTarget = target
-            } else if selecting != nil, self.pendingSelection == selecting {
-                // The command's own read did not find its photo, so it is not coming.
-                self.pendingSelection = nil
+            self.indexWalkTime = ContinuousClock.now - started
+            self.indexRefresh = nil
+            self.searchIndex?.cancel()
+            guard self.isSearching, self.loadedFolder == root, self.showHidden == hidden else {
+                fresh.cancel()
+                self.searchIndex = nil
+                return
             }
-            if changed || target != nil { self.saveState() }
+            self.searchIndex = fresh
+            self.runSearch(keepingResults: true)
+            if self.indexRefreshAgain { self.searchTreeChanged() }
         }
     }
 
@@ -618,23 +744,23 @@ final class Browser {
 
     private func folderChanged(_ change: FolderChange, in directory: URL) {
         guard loadedFolder == directory, folder == directory else { return }
-        if change.listing || change.deeper {
-            // The index of names is out of date. It is read again for the next search, or now if one is shown.
-            searchIndex?.cancel()
-            searchIndex = nil
-            if isSearching {
-                runSearch()
-                return
-            }
+        if batchDepth > 0 {
+            // A command on many files reads the folder once when it ends, not for every file it moves.
+            if change.listing { batchNeedsReload = true }
+            return
         }
-        if change.listing {
+        // The index of names is out of date.
+        if change.listing || change.deeper { searchTreeChanged() }
+        if change.listing, !isSearching {
             // A folder that went away is read through the normal path, which reports it as unavailable.
             if FileManager.default.fileExists(atPath: directory.path) { didChangeFiles(in: directory) } else { refresh() }
         }
-        // A rating given in another program is an attribute of the file.
+        // A rating given in another program is an attribute of the file. Only the files that were written are read.
         if !change.attributes.isEmpty {
-            forgetRatings(in: [organizationPath(directory)])
-            Task { [weak self] in await self?.reloadRatings(for: directory) }
+            Task { [weak self, organization] in
+                guard let changes = try? await organization.ratings(in: directory, named: change.attributes) else { return }
+                self?.showRatings(changes, in: directory)
+            }
         }
         // A photo written in place keeps its row in the grid and is drawn again from the new file.
         if !change.modified.isEmpty, photos.contains(where: { change.modified.contains($0.lastPathComponent) }) {
@@ -647,12 +773,19 @@ final class Browser {
         if folder == url, record { return }
         if folder != url {
             // A search belongs to the folder it was typed in.
-            searchText = ""
+            setSearchText("")
+            endSearch()
+            indexRefresh?.cancel()
+            indexRefresh = nil
             searchIndex?.cancel()
             searchIndex = nil
         }
         searchTask?.cancel()
         searchRunning = false
+        // The ratings of the folder that is being left are no longer waited for.
+        ratingsTask?.cancel()
+        refreshAgain = false
+        refreshAgainSelecting = nil
         if openedPhotoReveal?.folder != url { openedPhotoReveal = nil }
         if launchFolder != url { launchFolder = nil }
         rememberSelection()
@@ -709,6 +842,7 @@ final class Browser {
                     // Ratings normally arrive together with the photos, so badges and stars do not pop in after
                     // the grid. A ratings store that takes longer must not hold the photos back.
                     let ratings = Task { await self.reloadRatings(for: url) }
+                    self.ratingsTask = ratings
                     await self.wait(for: ratings, atMost: .milliseconds(100))
                     guard !Task.isCancelled else { return }
                     self.show(contents, ordered: ordered, in: url)
@@ -769,42 +903,44 @@ final class Browser {
     func setSearch(_ text: String) {
         guard text != searchText else { return }
         let wasSearching = isSearching
-        searchText = text
+        // The folder's own selection is kept for the return from the search.
+        if !wasSearching, !PhotoNameIndex.tokens(text).isEmpty { rememberSelection() }
+        setSearchText(text)
         guard let folder else { return }
         if isSearching {
-            if !wasSearching { rememberSelection() }
             // A folder that is still loading starts the search itself once it is listed.
             if loadedFolder == folder { runSearch() }
         } else if wasSearching {
-            searchTask?.cancel()
-            searchRunning = false
-            searchRatings = [:]
+            endSearch()
             open(folder, record: false)
         }
     }
 
     /// Shows the photo's own folder with the photo selected, and ends the search.
     func showInFolder(_ photo: URL) {
-        searchText = ""
-        searchTask?.cancel()
-        searchRunning = false
-        searchRatings = [:]
+        setSearchText("")
+        endSearch()
         revealOpenedPhoto(photo, selected: [photo])
     }
 
-    private func runSearch() {
+    /// With `keepingResults` the names were read again for the results on screen: the grid changes only
+    /// if the matches did.
+    private func runSearch(keepingResults: Bool = false) {
         guard let root = loadedFolder ?? folder else { return }
         let tokens = PhotoNameIndex.tokens(searchText)
         guard !tokens.isEmpty else { return }
         if searchIndex?.root != root || searchIndex?.includeHidden != showHidden {
+            indexRefresh?.cancel()
+            indexRefresh = nil
             searchIndex?.cancel()
             searchIndex = PhotoNameIndex(root: root, includeHidden: showHidden)
         }
         guard let index = searchIndex else { return }
         searchTask?.cancel()
-        searchRunning = true
+        searchRunning = !index.isComplete
+        let current = keepingResults && showsSearchResults ? listedPhotos : nil
         searchTask = Task { [weak self, searchWork] in
-            var shown: [URL]?
+            var shown = current
             while !Task.isCancelled {
                 // Read before the search, so a walk that ends in between is searched once more.
                 let complete = index.isComplete
@@ -815,10 +951,12 @@ final class Browser {
                     await self.showSearch(results, in: root)
                     guard !Task.isCancelled else { return }
                 }
-                self.searchTotal = results.total
-                self.searchTruncated = results.truncated
+                if self.searchTotal != results.total { self.searchTotal = results.total }
+                if self.searchTruncated != results.truncated { self.searchTruncated = results.truncated }
                 if complete {
-                    self.searchRunning = false
+                    if self.searchRunning { self.searchRunning = false }
+                    // A photo a command asked to select is not among the matches, so it is not coming.
+                    if keepingResults { self.pendingSelection = nil }
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(120))
@@ -845,13 +983,49 @@ final class Browser {
             // Nothing selected is left among the matches: the first match is selected, so the preview shows it.
             restoreSelection(nil)
         }
-        // Ratings live per folder. They are read for the folders of the results, so the badges follow the photos.
-        let paths = Set(results.photos.map { organizationPath($0.deletingLastPathComponent()) }).subtracting(searchRatings.keys)
-        for path in paths {
-            guard let ratings = try? await organization.ratings(in: URL(fileURLWithPath: path, isDirectory: true)) else { continue }
-            guard !Task.isCancelled, isSearching, folder == root else { return }
-            searchRatings[path] = ratings
+        loadSearchRatings(for: results.photos)
+    }
+
+    /// Reads the ratings of the matches that have none read yet. It runs beside the search and never holds it up.
+    /// Only the matching files are read, grouped by folder, and the badges are published in a few steps.
+    private func loadSearchRatings(for photos: [URL]) {
+        searchRatingsTask?.cancel()
+        let known = searchRatingsRead
+        searchRatingsTask = Task { [weak self, organization] in
+            let folders = await Task.detached(priority: .utility) { () -> [(folder: URL, paths: [String: String])] in
+                var folders: [String: (folder: URL, paths: [String: String])] = [:]
+                for photo in photos {
+                    let path = photo.path
+                    guard !known.contains(path) else { continue }
+                    let folder = photo.deletingLastPathComponent()
+                    folders[folder.path, default: (folder, [:])].paths[photo.lastPathComponent] = path
+                }
+                return Array(folders.values)
+            }.value
+            var rated: [String: PhotoRating] = [:]
+            var read: [String] = []
+            for (index, entry) in folders.enumerated() {
+                if Task.isCancelled { break }
+                let ratings = (try? await organization.ratings(in: entry.folder, named: Set(entry.paths.keys))) ?? [:]
+                for (name, path) in entry.paths {
+                    read.append(path)
+                    if let rating = ratings[name], rating != .unrated { rated[path] = rating }
+                }
+                if index % 64 == 63 {
+                    self?.publishSearchRatings(rated, read: read)
+                    rated = [:]
+                    read = []
+                }
+            }
+            self?.publishSearchRatings(rated, read: read)
         }
+    }
+
+    private func publishSearchRatings(_ rated: [String: PhotoRating], read: [String]) {
+        guard isSearching, !read.isEmpty else { return }
+        searchRatingsRead.formUnion(read)
+        // Assigned only when a badge changes, since every visible cell reads these.
+        if !rated.isEmpty { searchRatings.merge(rated) { _, new in new } }
     }
 
     func setSort(_ value: PhotoSort) {
@@ -913,7 +1087,7 @@ final class Browser {
     func rating(of photo: URL) -> PhotoRating {
         if session?.isExternal == true, viewedPhoto == photo { return openedPhotoRatings[photo] }
         // A search lists photos of many folders, and a rating is looked up by name within its own folder.
-        if isSearching { return searchRatings[organizationPath(photo.deletingLastPathComponent())]?[photo] ?? .unrated }
+        if isSearching { return searchRatings[photo.path] ?? .unrated }
         return folderRatings[photo]
     }
 
@@ -944,7 +1118,35 @@ final class Browser {
 
     func setRating(_ rating: PhotoRating, for photo: URL) async throws {
         try await organization.setRating(rating, for: photo, origin: organizationOrigin)
-        await applyOrganizationChange(.rating(photo))
+        // The one changed rating is shown as it is. The folder is not read again for it.
+        showRatings([photo.lastPathComponent: rating], in: photo.deletingLastPathComponent(), photo: photo)
+    }
+
+    /// Takes over the ratings of a few files of one folder wherever that folder is on screen.
+    private func showRatings(_ changes: [String: PhotoRating], in directory: URL, photo: URL? = nil) {
+        guard !changes.isEmpty else { return }
+        let path = organizationPath(directory)
+        if openedPhotoFolder.map(organizationPath) == path { reloadOpenedPhotoRatings() }
+        if isSearching {
+            let shown = photo.map { [$0] } ?? photos.filter {
+                changes[$0.lastPathComponent] != nil && organizationPath($0.deletingLastPathComponent()) == path
+            }
+            for photo in shown {
+                guard let rating = changes[photo.lastPathComponent] else { continue }
+                searchRatings[photo.path] = rating == .unrated ? nil : rating
+                searchRatingsRead.insert(photo.path)
+            }
+        }
+        guard let folder, organizationPath(folder) == path else {
+            forgetRatings(in: [path])
+            return
+        }
+        // Before the first ratings of the folder arrive there is nothing to change. They will include these.
+        guard hasRatingSnapshot else { return }
+        folderRatings.merge(changes)
+        forgetRatings(in: [path])
+        ratingMemories[folder] = folderRatings
+        if loadedFolder == folder, ratingFilter != .all { applyRatingFilter() }
     }
 
     func canChangeLocation(of photo: URL) -> Bool {
@@ -954,9 +1156,11 @@ final class Browser {
 
     /// The bundled samples live inside the app, where no file is moved, renamed or removed.
     private func isSample(_ photo: URL) -> Bool {
-        guard let samples else { return false }
-        let samplePath = organizationPath(samples).lowercased() + "/"
-        return organizationPath(photo).lowercased().hasPrefix(samplePath)
+        guard !samplePrefixes.isEmpty else { return false }
+        // The grid's paths come from a folder listing, so they hold no `..` to resolve. Comparing them
+        // as text keeps a menu over thousands of selected photos quick.
+        let path = photo.path.lowercased()
+        return samplePrefixes.contains { path.hasPrefix($0) }
     }
 
     /// Whether dropping the dragged photo on a folder would move it there.
@@ -1034,14 +1238,13 @@ final class Browser {
     private func applyOrganizationChange(_ change: PhotoOrganizationChange) async {
         switch change {
         case let .rating(photo):
-            let photoFolder = organizationPath(photo.deletingLastPathComponent())
-            forgetRatings(in: [photoFolder])
-            if openedPhotoFolder.map(organizationPath) == photoFolder { reloadOpenedPhotoRatings() }
-            if isSearching, let ratings = try? await organization.ratings(in: URL(fileURLWithPath: photoFolder, isDirectory: true)) {
-                searchRatings[photoFolder] = ratings
+            // Another window rated the photo. Only that file is read.
+            let directory = photo.deletingLastPathComponent()
+            guard let changes = try? await organization.ratings(in: directory, named: [photo.lastPathComponent]) else {
+                forgetRatings(in: [organizationPath(directory)])
+                return
             }
-            guard let folder, organizationPath(folder) == photoFolder else { return }
-            await reloadRatings(for: folder)
+            showRatings(changes, in: directory)
         case let .location(change):
             applyLocationChange(change)
         }
@@ -1072,10 +1275,19 @@ final class Browser {
         guard let folder else { return }
         let currentPath = organizationPath(folder)
         if currentPath == sourcePath, !isRename, viewedPhoto == oldPhoto { closeViewer() }
-        rememberSelection()
-        for directory in Array(memories.keys) where organizationPath(directory) == sourcePath {
-            guard let memory = memories[directory] else { continue }
-            memories[directory] = memory.replacing(oldPhoto, with: isRename ? newPhoto : nil)
+        if batchDepth > 0 {
+            // The selection is remembered once and follows all the files when the command ends.
+            if !batchRemembered {
+                batchRemembered = true
+                rememberSelection()
+            }
+            batchReplacements[sourcePath, default: [:]][oldPhoto] = isRename ? newPhoto : nil
+        } else {
+            rememberSelection()
+            for directory in Array(memories.keys) where organizationPath(directory) == sourcePath {
+                guard let memory = memories[directory] else { continue }
+                memories[directory] = memory.replacing(oldPhoto, with: isRename ? newPhoto : nil)
+            }
         }
         guard currentPath == sourcePath || currentPath == destinationPath else { return }
 

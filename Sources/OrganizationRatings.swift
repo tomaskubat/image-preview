@@ -63,11 +63,16 @@ enum PhotoRatingFilter: Hashable, Sendable {
 }
 
 struct FolderRatings: Sendable {
-    private let names: [String: PhotoRating]
+    private var names: [String: PhotoRating]
 
     init(_ names: [String: PhotoRating] = [:]) { self.names = names }
 
     subscript(photo: URL) -> PhotoRating { names[photo.lastPathComponent] ?? .unrated }
+
+    /// Takes over the ratings of a few files, so one changed star does not need the whole folder read again.
+    mutating func merge(_ changes: [String: PhotoRating]) {
+        for (name, rating) in changes { names[name] = rating == .unrated ? nil : rating }
+    }
 }
 
 struct StoredPhotoRating {

@@ -140,6 +140,28 @@ actor PhotoOrganization {
         return FolderRatings(matches)
     }
 
+    /// The ratings of the named files only. A change to a few files of a large folder asks for these
+    /// and leaves the other files unread.
+    func ratings(in folder: URL, named names: Set<String>) throws -> [String: PhotoRating] {
+        let database = try ratingDatabase()
+        let directory = try PhotoDirectory(folder)
+        let records = names.count > 8 ? try database.ratings(in: directory.path) : [:]
+        var result: [String: PhotoRating] = [:]
+        for name in names {
+            try Task.checkCancellation()
+            if let rating = RatingAttribute.read(directory.path + "/" + name) {
+                result[name] = rating
+                continue
+            }
+            let record = names.count > 8 ? records[name] : try database.rating(in: directory.path, name: name)
+            let stored = record.flatMap { record in
+                (try? directory.fileVersion(name).ratingIdentity) == record.fileIdentity ? record.rating : nil
+            }
+            result[name] = stored ?? .unrated
+        }
+        return result
+    }
+
     func setRating(_ rating: PhotoRating, for photo: URL, origin: UUID? = nil) throws {
         let directory = try PhotoDirectory(photo.deletingLastPathComponent())
         let name = photo.lastPathComponent

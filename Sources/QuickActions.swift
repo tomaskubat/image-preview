@@ -64,11 +64,33 @@ enum PhotoOpenWith {
         FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
     }
 
-    /// The submenu of the context menu. The default app is first and set apart.
-    static func menu(for photos: [URL]) -> NSMenu {
-        let menu = NSMenu(title: "Open With")
-        menu.autoenablesItems = false
-        guard let first = photos.first else { return menu }
+    /// The submenu of the context menu. It asks the system for the apps when it opens, not on every right-click.
+    static func menu(for photos: [URL]) -> NSMenu { LazyMenu(photos) }
+
+    private final class LazyMenu: NSMenu, NSMenuDelegate {
+        private let photos: [URL]
+        private var filled = false
+
+        init(_ photos: [URL]) {
+            self.photos = photos
+            super.init(title: "Open With")
+            autoenablesItems = false
+            delegate = self
+        }
+
+        @available(*, unavailable)
+        required init(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            guard !filled else { return }
+            filled = true
+            PhotoOpenWith.fill(menu, for: photos)
+        }
+    }
+
+    /// The default app is first and set apart.
+    static func fill(_ menu: NSMenu, for photos: [URL]) {
+        guard let first = photos.first else { return }
         let apps = applications(for: first)
         let preferred = NSWorkspace.shared.urlForApplication(toOpen: first)?.standardizedFileURL
         for app in apps {
@@ -84,7 +106,6 @@ enum PhotoOpenWith {
             none.isEnabled = false
             menu.addItem(none)
         }
-        return menu
     }
 
     private final class OpenWithItem: NSMenuItem {

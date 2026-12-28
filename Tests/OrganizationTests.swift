@@ -214,7 +214,10 @@ struct OrganizationTests {
 
         let apps = PhotoOpenWith.applications(for: photo)
         expect(!apps.contains(Bundle.main.bundleURL.standardizedFileURL) && Set(apps).count == apps.count, "Open With lists each other app once")
-        expect(PhotoOpenWith.menu(for: [photo]).items.contains { !$0.isSeparatorItem }, "the Open With menu is never empty")
+        let openWith = PhotoOpenWith.menu(for: [photo])
+        expect(openWith.items.isEmpty, "the Open With menu asks for the apps only when it opens")
+        openWith.delegate?.menuNeedsUpdate?(openWith)
+        expect(openWith.items.contains { !$0.isSeparatorItem }, "the Open With menu is never empty")
     }
 
     /// Ratings written to the files themselves, which is how the app outside a test session keeps them.
@@ -260,6 +263,14 @@ struct OrganizationTests {
         try await portable.setRating(.unrated, for: earlier)
         ratings = try await PhotoOrganization(databaseURL: database, samples: nil).ratings(in: album)
         expect(ratings[earlier] == .unrated, "a cleared rating does not come back from the database")
+
+        // A few names are read on their own, from the file or from the database.
+        try makeImage(photo, type: .jpeg, withEXIF: false)
+        try await portable.setRating(.three, for: photo)
+        try await PhotoOrganization(databaseURL: database, samples: nil).setRating(.one, for: earlier)
+        let some = try await portable.ratings(in: album, named: [photo.lastPathComponent, earlier.lastPathComponent, "Missing.jpg"])
+        expect(some == [photo.lastPathComponent: .three, earlier.lastPathComponent: .one, "Missing.jpg": .unrated],
+               "single names are read without the rest of the folder: \(some)")
 
         // A rating written by another program, as a number that is not a whole star.
         let foreign = try PropertyListSerialization.data(fromPropertyList: NSNumber(value: 4.6), format: .binary, options: 0)

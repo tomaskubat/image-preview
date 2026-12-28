@@ -244,6 +244,17 @@ final class FolderWatcher {
     private final class Target {
         let path: String
         let report: @Sendable (FolderChange) -> Void
+        /// Asked on the watcher's queue only.
+        private var imageExtensions: [String: Bool] = [:]
+
+        func isImage(_ suffix: String) -> Bool {
+            guard !suffix.isEmpty else { return false }
+            let key = suffix.lowercased()
+            if let known = imageExtensions[key] { return known }
+            let image = UTType(filenameExtension: key)?.conforms(to: .image) == true
+            imageExtensions[key] = image
+            return image
+        }
 
         init(path: String, report: @escaping @Sendable (FolderChange) -> Void) {
             self.path = path
@@ -283,7 +294,9 @@ final class FolderWatcher {
                     }
                     let moved = flag & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed) != 0
                     guard path.deletingLastPathComponent == target.path else {
-                        if moved { change.deeper = true }
+                        // Deeper down only folders and photos matter. Other files come and go all the time,
+                        // in a home folder every few seconds.
+                        if moved, flag & kFSEventStreamEventFlagItemIsDir != 0 || target.isImage(path.pathExtension) { change.deeper = true }
                         continue
                     }
                     let name = path.lastPathComponent

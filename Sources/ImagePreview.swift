@@ -356,31 +356,7 @@ struct BrowserWindow: View {
                     toolbarButton("Forward", "chevron.right", enabled: browser.canGoForward) { browser.historyStep(1) }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Search Names", text: Binding(get: { browser.searchText }, set: { browser.setSearch($0) }))
-                            .textFieldStyle(.plain)
-                            .focused($searchFocus)
-                            .onSubmit { keyboardFocus = true }
-                            .onExitCommand {
-                                browser.setSearch("")
-                                keyboardFocus = true
-                            }
-                            .accessibilityLabel("Search Names in This Folder and Its Subfolders")
-                        if !browser.searchText.isEmpty {
-                            Button {
-                                browser.setSearch("")
-                                keyboardFocus = true
-                            } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear Search")
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(width: 190, height: 26)
-                    .help("Search photo names in this folder and its subfolders")
+                    SearchField(browser: browser, focus: $searchFocus) { keyboardFocus = true }
                     .disabled(browser.folder == nil)
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -447,7 +423,7 @@ struct BrowserWindow: View {
                     ProgressView("Searching Subfolders")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ContentUnavailableView.search(text: browser.searchText)
+                    ContentUnavailableView.search
                 }
             } else if browser.ratingFilter != .all, !browser.hasRatingSnapshot {
                 ProgressView("Loading Ratings")
@@ -680,6 +656,8 @@ struct BrowserWindow: View {
         let chosen = targets(of: photo)
         let many = chosen.count > 1 ? " \(chosen.count) Photos" : ""
         let canConvert = canPresentPhotoSheet && chosen.allSatisfy(browser.canEdit)
+        // Asked once for the menu. With thousands of photos selected each answer walks them all.
+        let removable = canPresentPhotoSheet && browser.canTrash(chosen)
         let resize = PhotoContextMenuItem("Resize" + many) { if canConvert { photoSheet = .resize(chosen) } }
         let export = PhotoContextMenuItem("Export" + many) { if canConvert { photoSheet = .export(chosen) } }
         let duplicate = PhotoContextMenuItem("Duplicate" + many) { duplicate(chosen) }
@@ -719,7 +697,7 @@ struct BrowserWindow: View {
         if chosen.count > 1 {
             rename = PhotoContextMenuItem("Rename\(many)…") { if canPresentPhotoSheet { photoSheet = .rename(chosen) } }
             move = PhotoContextMenuItem("Move\(many) To…") { moveSelection(chosen) }
-            rename.isEnabled = canPresentPhotoSheet && browser.canMove(chosen)
+            rename.isEnabled = removable
         } else {
             rename = PhotoContextMenuItem("Rename…") { requestLocationChange(for: photo, isMove: false) }
             move = PhotoContextMenuItem("Move To…") { requestLocationChange(for: photo, isMove: true) }
@@ -732,7 +710,7 @@ struct BrowserWindow: View {
         let trash = PhotoContextMenuItem(chosen.count > 1 ? "Move \(chosen.count) Photos to Trash" : "Move to Trash") {
             requestTrash(chosen)
         }
-        trash.isEnabled = canPresentPhotoSheet && browser.canTrash(chosen)
+        trash.isEnabled = removable
         menu.addItem(trash)
         return menu
     }
@@ -1319,6 +1297,42 @@ private enum PhotoSheet: Identifiable {
 /// A command a sheet handed to the window, to start when the sheet has closed.
 private struct PendingWork {
     let start: () -> Void
+}
+
+/// The search field of the toolbar. It reads the search text itself, so typing redraws this field and not the window.
+private struct SearchField: View {
+    let browser: Browser
+    var focus: FocusState<Bool>.Binding
+    /// Gives the keyboard back to the grid.
+    let done: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search Names", text: Binding(get: { browser.searchText }, set: { browser.setSearch($0) }))
+                .textFieldStyle(.plain)
+                .focused(focus)
+                .onSubmit(done)
+                .onExitCommand {
+                    browser.setSearch("")
+                    done()
+                }
+                .accessibilityLabel("Search Names in This Folder and Its Subfolders")
+            if !browser.searchText.isEmpty {
+                Button {
+                    browser.setSearch("")
+                    done()
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear Search")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(width: 190, height: 26)
+        .help("Search photo names in this folder and its subfolders")
+    }
 }
 
 /// A Live Photo and the video that plays over it.

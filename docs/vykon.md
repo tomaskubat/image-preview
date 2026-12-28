@@ -70,3 +70,18 @@ Okno už nečte výběr, hodnocení ani požadavek na pozici rolování. Čtou j
 
 Prohlížeč při přechodu na další fotku nakreslí snímek, který už je v paměti. Když v paměti není, nechá při velikosti podle okna nejdéle 200 ms předchozí fotku a teprve potom ukáže indikátor načítání. Hodnocení se čte před zobrazením fotek, nejdéle 100 ms, a při návratu do navštívené složky se ukáže z paměti hned.
 
+
+## Review po přidání hledání, hodnocení v souborech a hromadných příkazů
+
+Review nových funkcí měřilo na složce s 20 000 soubory, z toho 10 % hodnocených, s teplou cache souborů. Měřicí skripty byly jednorázové a v repozitáři nejsou.
+
+| Co se dělo | Před opravou | Po opravě |
+|---|---|---|
+| Změna jedné hvězdičky | Aplikace znovu přečetla atributy celé složky, 337 ms, a po události ze sledování složky ještě jednou. | Zobrazí se rovnou zapsaná hodnota. Po události se čtou jen soubory, které událost jmenuje. |
+| Hromadné přejmenování nebo přesun | Zapamatovaný výběr se přestavěl pro každý soubor zvlášť. Pro 5 000 fotek to vychází asi na 18 s hlavního vlákna. | Výběr se přemapuje jednou na konci příkazu a sledování složky se během příkazu odkládá. |
+| Změna v podsložce při zobrazeném hledání | Index názvů se zahodil, mřížka se vyprázdnila a hledání začalo znovu. V domovské složce chodí taková událost zhruba každé 2 s. | Výsledky zůstanou na obrazovce. Nový index se přečte na pozadí, nejvýš jeden najednou, a vymění se až celý. Index zneplatní jen změna složky nebo obrázku. |
+| Hodnocení u výsledků hledání | Pro každou složku výsledků se četly atributy všech jejích souborů a hledání na to čekalo. Cesty 10 000 výsledků se počítaly na hlavním vlákně, 117 ms. | Hodnocení se čte stranou jen pro nalezené soubory a hledání na ně nečeká. |
+| Dlouhé kopírování do otevřené složky | Každá událost zrušila rozběhnuté čtení výpisu, takže se při trvalém přísunu souborů nedokončilo žádné. | Rozběhnuté čtení doběhne a naplánuje se nejvýš jedno další. |
+| Kontextová nabídka nad velkým výběrem | Pravidlo pro ukázky se počítalo pro každou fotku znovu, 146 ms pro 10 000 fotek a dvakrát za nabídku. Open With se plnilo při každém kliknutí. | Cesta k ukázkám se spočítá jednou, pravidlo se ptá jednou za nabídku a Open With se plní až při otevření podnabídky. |
+
+`make benchmark` po těchto úpravách neukázal změnu v načítání náhledů. Neopraveno zůstává: druhé okno nad stejnou složkou se při hromadném příkazu obnovuje po každém souboru, Koš neukazuje průběh a první čtení hodnocení velké složky dál trvá stovky milisekund, protože se čte atribut každého souboru.
