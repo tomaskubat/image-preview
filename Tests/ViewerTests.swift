@@ -171,6 +171,53 @@ struct ViewerTests {
         let original = await images.image(second, maxPixels: nil, purpose: .viewer)
         expect(original?.width == 3 && original?.height == 2, "actual size decodes the original pixel dimensions")
 
+        expect(images.cachedThumbnail(second, maxPixels: 320) == nil, "a thumbnail that was never decoded is not in memory")
+        async let firstRequest = images.image(second, maxPixels: 320, thumbnail: true)
+        async let secondRequest = images.image(second, maxPixels: 320, thumbnail: true)
+        let (thumbnail, duplicate) = await (firstRequest, secondRequest)
+        expect(thumbnail != nil && thumbnail === duplicate, "simultaneous requests for one thumbnail return the same image")
+        expect(images.cachedThumbnail(second, maxPixels: 320) === thumbnail, "a decoded thumbnail is available without waiting")
+        expect(images.cachedThumbnail(second, maxPixels: 512) === thumbnail, "another thumbnail size stands in until the requested one is decoded")
+        expect(images.cachedFrame(second, maxPixels: 320) == nil, "thumbnails and viewer frames are cached separately")
+
+        images.prefetchThumbnails([third], maxPixels: 320)
+        let prefetchDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while images.cachedThumbnail(third, maxPixels: 320) == nil && ContinuousClock.now < prefetchDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        expect(images.cachedThumbnail(third, maxPixels: 320)?.width == 3, "prefetching decodes a thumbnail before its cell asks for it")
+        try FileManager.default.removeItem(at: third)
+        try writeJPEG(to: third, width: 6, height: 4)
+        let replaced = await images.image(third, maxPixels: 320, thumbnail: true)
+        expect(replaced?.width == 6, "a replaced file is decoded again instead of served from memory")
+
+        let large = directory.appendingPathComponent("Large.jpg")
+        try writeJPEG(to: large, width: 640, height: 480)
+        let largeThumbnail = await images.image(large, maxPixels: 320, thumbnail: true)
+        expect(largeThumbnail?.width == 320, "a large photo is decoded at the requested thumbnail size")
+        try FileManager.default.removeItem(at: large)
+        try writeJPEG(to: large, width: 8, height: 6)
+        let shrunk = await images.image(large, maxPixels: 320, thumbnail: true)
+        expect(shrunk?.width == 8 && images.cachedThumbnail(large, maxPixels: 320) === shrunk,
+               "a smaller replacement is what memory returns afterwards, not the previous large thumbnail")
+
+        let crowd = try (0..<60).map { index -> URL in
+            let photo = directory.appendingPathComponent("Crowd \(index).jpg")
+            try writeJPEG(to: photo, width: 256, height: 192)
+            return photo
+        }
+        for _ in 0..<25 {
+            images.prefetchThumbnails(crowd, maxPixels: 320)
+            images.prefetchThumbnails([], maxPixels: 320)
+        }
+        images.prefetchThumbnails(crowd, maxPixels: 320)
+        let crowdDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while crowd.contains(where: { images.cachedThumbnail($0, maxPixels: 320) == nil }) && ContinuousClock.now < crowdDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        expect(crowd.allSatisfy { images.cachedThumbnail($0, maxPixels: 320) != nil },
+               "replacing a pending prefetch list neither blocks nor loses the thumbnails that are still wanted")
+
         browser.show()
         try FileManager.default.removeItem(at: second)
         let removed = await images.image(second, maxPixels: 2, purpose: .viewer)
@@ -189,12 +236,12 @@ struct ViewerTests {
         expect(!browser.loading, "the folder finished loading")
     }
 
-    private static func writeJPEG(to url: URL) throws {
+    private static func writeJPEG(to url: URL, width: Int = 3, height: Int = 2) throws {
         let color = CGColorSpaceCreateDeviceRGB()
-        let canvas = CGContext(data: nil, width: 3, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+        let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                space: color, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
         canvas.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
-        canvas.fill(CGRect(x: 0, y: 0, width: 3, height: 2))
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
         CGImageDestinationAddImage(destination, canvas.makeImage()!, nil)
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }

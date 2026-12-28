@@ -33,6 +33,13 @@ struct Performance {
         let peakRSSBytes: Int
     }
 
+    private struct ScrollTrial: Encodable {
+        let firstViewportMilliseconds: Double
+        let wholeFolderMilliseconds: Double
+        let returnMilliseconds: Double
+        let peakRSSBytes: Int
+    }
+
     @MainActor
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
@@ -56,8 +63,18 @@ struct Performance {
                 let root = URL(filePath: arguments[1], directoryHint: .isDirectory)
                 let trial = try await measure(root, count: count, viewport: viewport, maxPixels: maxPixels)
                 try printJSON(trial)
+            case "prepare-screenshots" where arguments.count == 3:
+                let count = try positiveInteger(arguments[2])
+                let root = URL(filePath: arguments[1], directoryHint: .isDirectory)
+                try printJSON(prepareScreenshots(root, count: count))
+            case "scroll" where arguments.count == 5:
+                let count = try positiveInteger(arguments[2])
+                let viewport = try positiveInteger(arguments[3])
+                let maxPixels = try positiveInteger(arguments[4])
+                let root = URL(filePath: arguments[1], directoryHint: .isDirectory)
+                try printJSON(try await measureScroll(root, count: count, viewport: viewport, maxPixels: maxPixels))
             default:
-                throw BenchmarkError(message: "Expected display, prepare <directory> <count>, or measure <directory> <count> <viewport> <pixels>.")
+                throw BenchmarkError(message: "Expected display, prepare <directory> <count>, measure <directory> <count> <viewport> <pixels>, prepare-screenshots <directory> <count>, or scroll <directory> <count> <viewport> <pixels>.")
             }
         } catch {
             FileHandle.standardError.write(Data("Benchmark: \(error.localizedDescription)\n".utf8))
@@ -140,6 +157,91 @@ struct Performance {
             throw BenchmarkError(message: "Could not encode fixture JPEG.")
         }
         return data as Data
+    }
+
+    /// Screenshot-like fixtures: large RGBA PNGs, which cost a full decode for every thumbnail.
+    private static func prepareScreenshots(_ root: URL, count: Int) throws -> FixtureInfo {
+        let width = 2_400, height = 1_950
+        let target = root.appending(path: "Photos", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let variants = try (1...4).map { try makeScreenshot(seed: UInt32($0), width: width, height: height) }
+        var sizes: [Int] = []
+        for index in 0..<count {
+            let data = variants[index % variants.count]
+            try data.write(to: target.appending(path: "Screenshot-\(index + 1).png"), options: .withoutOverwriting)
+            sizes.append(data.count)
+        }
+        return FixtureInfo(
+            width: width, height: height, minimumBytes: sizes.min() ?? 0, maximumBytes: sizes.max() ?? 0,
+            totalBytes: sizes.reduce(0, +)
+        )
+    }
+
+    private static func makeScreenshot(seed: UInt32, width: Int, height: Int) throws -> Data {
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { throw BenchmarkError(message: "Could not create fixture screenshot.") }
+        var random = seed &* 2_654_435_761 &+ 12_345
+        func next(_ limit: Int) -> CGFloat {
+            random = random &* 1_664_525 &+ 1_013_904_223
+            return CGFloat(Int(random >> 8) % limit)
+        }
+        context.setFillColor(red: next(100) / 100, green: next(100) / 100, blue: next(100) / 100, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        // Overlapping translucent panels give the PNG window-like structure that does not compress to nothing.
+        for _ in 0..<600 {
+            context.setFillColor(red: next(100) / 100, green: next(100) / 100, blue: next(100) / 100, alpha: 0.5)
+            context.fill(CGRect(x: next(width), y: next(height), width: 40 + next(500), height: 12 + next(240)))
+        }
+        let data = NSMutableData()
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+        else { throw BenchmarkError(message: "Could not create fixture screenshot.") }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw BenchmarkError(message: "Could not encode fixture screenshot.") }
+        return data as Data
+    }
+
+    /// Fills the first viewport, scrolls through the whole folder one viewport at a time and returns to the top.
+    private static func measureScroll(_ root: URL, count: Int, viewport: Int, maxPixels: Int) async throws -> ScrollTrial {
+        let target = root.appending(path: "Photos", directoryHint: .isDirectory)
+        let images = PhotoImages()
+        guard let listing = await FolderListings().read(target) else { throw CancellationError() }
+        let photos = try listing.get().photos
+        guard photos.count == count else {
+            throw BenchmarkError(message: "Expected \(count) screenshots, found \(photos.count).")
+        }
+        let clock = ContinuousClock()
+        func fill(_ window: ArraySlice<URL>) async throws -> Double {
+            let start = clock.now
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for photo in window {
+                    group.addTask(priority: .userInitiated) {
+                        guard await images.image(photo, maxPixels: maxPixels, thumbnail: true) != nil else {
+                            throw BenchmarkError(message: "Could not decode \(photo.lastPathComponent).")
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+            return milliseconds(start.duration(to: clock.now))
+        }
+        let first = try await fill(photos.prefix(viewport))
+        var whole = first
+        for start in stride(from: viewport, to: photos.count, by: viewport) {
+            whole += try await fill(photos[start..<min(start + viewport, photos.count)])
+        }
+        let back = try await fill(photos.prefix(viewport))
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else {
+            throw BenchmarkError(message: "Could not retrieve peak resident memory.")
+        }
+        return ScrollTrial(
+            firstViewportMilliseconds: first, wholeFolderMilliseconds: whole, returnMilliseconds: back,
+            peakRSSBytes: usage.ru_maxrss
+        )
     }
 
     private static func measure(_ root: URL, count: Int, viewport: Int, maxPixels: Int) async throws -> Trial {

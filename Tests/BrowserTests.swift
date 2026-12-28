@@ -66,12 +66,28 @@ struct BrowserTests {
         expect(reopened.gridRestore == browser.gridRestore, "restart restores scroll")
         expect(!reopened.showingAscending, "restart restores sort order")
 
+        let racing = fixture.appendingPathComponent("Racing", isDirectory: true)
+        let racingEmpty = fixture.appendingPathComponent("Racing Empty", isDirectory: true)
+        try files.createDirectory(at: racing, withIntermediateDirectories: false)
+        try files.createDirectory(at: racingEmpty, withIntermediateDirectories: false)
+        try Data().write(to: racing.appendingPathComponent("DSC_1.jpg"))
+        // Neither folder is in memory, so every read below is asynchronous and the earlier ones finish late.
         for _ in 0..<20 {
-            reopened.open(first)
-            reopened.open(second)
+            reopened.open(racing)
+            reopened.open(racingEmpty)
         }
+        expect(reopened.loading, "a folder that is not in memory loads asynchronously")
         try await waitForListing(reopened)
-        expect(reopened.folder == folderURL(second) && reopened.photos.isEmpty, "stale reads do not replace the current folder (\(reopened.folder?.absoluteString ?? "nil"), \(folderURL(second).absoluteString), \(reopened.photos.count) photos")
+        expect(reopened.folder == folderURL(racingEmpty) && reopened.photos.isEmpty, "stale reads do not replace the current folder (\(reopened.folder?.absoluteString ?? "nil"), \(reopened.photos.count) photos)")
+        reopened.open(first)
+        try await waitForListing(reopened)
+        reopened.open(second)
+        try await waitForListing(reopened)
+
+        reopened.open(first)
+        expect(!reopened.loading && reopened.folder == folderURL(first) && reopened.photos.count == 3,
+               "a folder whose listing is still in memory is shown at once, without a loading state")
+        expect(reopened.selected == browser.selected, "the folder shown at once keeps its remembered selection")
 
         reopened.open(missing)
         try await waitForListing(reopened)
@@ -80,6 +96,11 @@ struct BrowserTests {
         try await waitForListing(reopened)
         let added = first.appendingPathComponent("DSC_11.jpg")
         try Data().write(to: added)
+        reopened.open(second)
+        try await waitForListing(reopened)
+        reopened.open(first)
+        try await waitForListing(reopened)
+        expect(reopened.photos.contains { $0.path == added.path }, "a folder that changed is listed again instead of shown from memory")
         reopened.refresh()
         try await waitForListing(reopened)
         expect(reopened.photos.contains { $0.path == added.path }, "refresh reads new files")

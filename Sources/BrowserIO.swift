@@ -150,6 +150,8 @@ final class FolderListings: @unchecked Sendable {
         let key: Key
         let version: Version
         let contents: FolderContents
+        // Checking an internal volume is quick. An external disk may have to spin up first.
+        let isInternal: Bool
         var itemCount: Int { contents.folders.count + contents.photos.count }
     }
 
@@ -172,13 +174,23 @@ final class FolderListings: @unchecked Sendable {
             do {
                 let contents = try FolderContents.read(folder, includeHidden: includeHidden, isCancelled: isCancelled)
                 if !isCancelled(), let version, Version(key.path) == version {
-                    store(Entry(key: key, version: version, contents: contents), generation: generation)
+                    let isInternal = (try? folder.resourceValues(forKeys: [.volumeIsInternalKey]))?.volumeIsInternal == true
+                    store(Entry(key: key, version: version, contents: contents, isInternal: isInternal), generation: generation)
                 }
                 return .success(contents)
             } catch {
                 return .failure(FolderReadError(error))
             }
         }
+    }
+
+    /// A warm listing that is still current, checked on the caller's thread.
+    /// Only folders on internal volumes qualify, so the check is a few system calls that cannot wait for a disk to wake.
+    func cached(_ folder: URL, includeHidden: Bool = false) -> FolderContents? {
+        let key = Key(path: folder.path, includeHidden: includeHidden)
+        guard lock.withLock({ entries.contains { $0.key == key && $0.isInternal } }),
+              let version = Version(key.path) else { return nil }
+        return cached(key, version: version)
     }
 
     func invalidate(under directory: URL) {
@@ -240,62 +252,258 @@ enum FolderReadError: String, Error, Sendable {
 final class PhotoImages: @unchecked Sendable {
     enum Purpose { case thumbnail, preview, viewer, prefetch }
 
+    /// Decode sizes for grid thumbnails. A cell uses the smallest one that covers it.
+    static let thumbnailSizes = [320, 512]
     static let shared = PhotoImages()
-    private let cache = NSCache<NSString, CGImage>()
-    private let thumbnails = BrowserWork(name: "Image Preview thumbnails", concurrency: 3, qualityOfService: .userInitiated)
-    private let preview = BrowserWork(name: "Image Preview preview", concurrency: 1, qualityOfService: .userInitiated)
-    private let viewer = BrowserWork(name: "Image Preview viewer", concurrency: 2, qualityOfService: .userInitiated)
-    private let original = BrowserWork(name: "Image Preview original size", concurrency: 1, qualityOfService: .userInitiated)
-    private let neighbors = BrowserWork(name: "Image Preview viewer neighbors", concurrency: 1, qualityOfService: .utility)
+
+    private final class Entry: @unchecked Sendable {
+        let image: CGImage
+        let version: String
+
+        init(image: CGImage, version: String) {
+            self.image = image
+            self.version = version
+        }
+    }
+
+    private final class Waiter: @unchecked Sendable {
+        var cancelled = false
+    }
+
+    /// One decode that every request for the same file version and size waits on.
+    private final class Flight: @unchecked Sendable {
+        var waiters: [(waiter: Waiter, continuation: CheckedContinuation<CGImage?, Never>)] = []
+        var started = false
+        var queues: [OperationQueue] = []
+        weak var operation: Operation?
+    }
+
+    // Thumbnails have their own budget, so a viewer frame of tens of megabytes cannot evict a screenful of them.
+    private let thumbnailCache = NSCache<NSString, Entry>()
+    private let frameCache = NSCache<NSString, Entry>()
+    private let largestFrame: Int
+    // A photo smaller than the requested size is stored once, under its own size. These map the requested key to it.
+    private let thumbnailKeys = NSCache<NSString, NSString>()
+    private let frameKeys = NSCache<NSString, NSString>()
+    private let lock = NSLock()
+    private var flights: [String: Flight] = [:]
+    private var prefetches: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    private let lookups = PhotoImages.queue("Image Preview image lookup", 4, .userInitiated)
+    private let thumbnails = PhotoImages.queue(
+        "Image Preview thumbnails", max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)), .userInitiated
+    )
+    private let preview = PhotoImages.queue("Image Preview preview", 1, .userInitiated)
+    private let viewer = PhotoImages.queue("Image Preview viewer", 2, .userInitiated)
+    private let original = PhotoImages.queue("Image Preview original size", 1, .userInitiated)
+    private let neighbors = PhotoImages.queue("Image Preview viewer neighbors", 1, .utility)
 
     init() {
-        cache.totalCostLimit = 96 * 1_024 * 1_024
-        cache.countLimit = 1_024
+        let megabyte = 1_024 * 1_024
+        let memory = Int(clamping: ProcessInfo.processInfo.physicalMemory)
+        thumbnailCache.totalCostLimit = max(192 * megabyte, min(768 * megabyte, memory / 16))
+        frameCache.totalCostLimit = 256 * megabyte
+        largestFrame = 128 * megabyte
+        thumbnailKeys.countLimit = 8_192
+        frameKeys.countLimit = 1_024
+    }
+
+    private static func queue(_ name: String, _ concurrency: Int, _ qualityOfService: QualityOfService) -> OperationQueue {
+        let queue = OperationQueue()
+        queue.name = name
+        queue.maxConcurrentOperationCount = concurrency
+        queue.qualityOfService = qualityOfService
+        return queue
+    }
+
+    private static func key(_ url: URL, _ maxPixels: Int?) -> String {
+        "\(url.path)|\(maxPixels ?? 0)"
+    }
+
+    private func entry(_ key: String, in cache: NSCache<NSString, Entry>) -> Entry? {
+        if let entry = cache.object(forKey: key as NSString) { return entry }
+        return sharedKeys(for: cache).object(forKey: key as NSString).flatMap { cache.object(forKey: $0) }
+    }
+
+    private func share(_ storedKey: String, as key: String, in cache: NSCache<NSString, Entry>) {
+        // An older, larger version of the file may still sit under the requested key and would hide the shared entry.
+        cache.removeObject(forKey: key as NSString)
+        sharedKeys(for: cache).setObject(storedKey as NSString, forKey: key as NSString)
+    }
+
+    private func sharedKeys(for cache: NSCache<NSString, Entry>) -> NSCache<NSString, NSString> {
+        cache === thumbnailCache ? thumbnailKeys : frameKeys
+    }
+
+    /// The decoded thumbnail if memory holds one, without checking the file. Safe on the main thread.
+    /// Falls back to another thumbnail size, which stands in until the requested one is decoded.
+    func cachedThumbnail(_ url: URL, maxPixels: Int) -> CGImage? {
+        if let entry = entry(Self.key(url, maxPixels), in: thumbnailCache) { return entry.image }
+        for size in Self.thumbnailSizes where size != maxPixels {
+            if let entry = entry(Self.key(url, size), in: thumbnailCache) { return entry.image }
+        }
+        return nil
+    }
+
+    /// The decoded preview or viewer frame if memory holds one, without checking the file. Safe on the main thread.
+    func cachedFrame(_ url: URL, maxPixels: Int?) -> CGImage? {
+        entry(Self.key(url, maxPixels), in: frameCache)?.image
     }
 
     func image(_ url: URL, maxPixels: Int?, thumbnail: Bool = false) async -> CGImage? {
         await image(url, maxPixels: maxPixels, purpose: thumbnail ? .thumbnail : .preview)
     }
 
-    func image(_ url: URL, maxPixels: Int?, purpose: Purpose) async -> CGImage? {
-        let work: BrowserWork
+    func image(_ url: URL, maxPixels: Int?, purpose: Purpose, background: Bool = false) async -> CGImage? {
+        let url = URL(fileURLWithPath: url.path, isDirectory: false)
+        let key = Self.key(url, maxPixels)
+        let cache = purpose == .thumbnail ? thumbnailCache : frameCache
+        // The file check runs on its own queue, so an image already in memory never waits behind a decode.
+        guard let version = await version(of: url), !Task.isCancelled else { return nil }
+        if let entry = entry(key, in: cache), entry.version == version { return entry.image }
+
+        let work: OperationQueue
         switch purpose {
         case .thumbnail: work = thumbnails
         case .preview: work = preview
         case .viewer: work = maxPixels == nil ? original : viewer
         case .prefetch: work = neighbors
         }
-        return await work.run { [self] isCancelled in
-            let url = URL(fileURLWithPath: url.path, isDirectory: false)
-            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .fileIdentifierKey]) else { return nil }
-            let version = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-            let key = "\(url.path)|\(values.fileIdentifier ?? 0)|\(version)|\(values.fileSize ?? 0)|\(maxPixels ?? 0)" as NSString
-            if let result = cache.object(forKey: key) { return result }
-            guard !isCancelled(), let source = CGImageSourceCreateWithURL(url as CFURL, [
-                kCGImageSourceShouldCache: false,
-            ] as CFDictionary) else { return nil }
+        return await decoded(url, maxPixels: maxPixels, version: version, thumbnail: purpose == .thumbnail, on: work, background: background)
+    }
 
-            let pixelLimit: Int
-            if let maxPixels {
-                pixelLimit = maxPixels
-            } else {
-                let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-                let width = properties?[kCGImagePropertyPixelWidth] as? Int ?? 1
-                let height = properties?[kCGImagePropertyPixelHeight] as? Int ?? 1
-                pixelLimit = max(width, height)
+    /// Decodes thumbnails the grid is about to show. Each call replaces the previous wish list.
+    func prefetchThumbnails(_ urls: [URL], maxPixels: Int) {
+        let wanted = Set(urls.map { Self.key($0, maxPixels) })
+        lock.lock()
+        let dropped = prefetches.keys.filter { !wanted.contains($0) }.compactMap { prefetches.removeValue(forKey: $0)?.task }
+        for url in urls {
+            let key = Self.key(url, maxPixels)
+            guard prefetches[key] == nil, entry(key, in: thumbnailCache) == nil else { continue }
+            let id = UUID()
+            let task = Task(priority: .utility) { [weak self] in
+                _ = await self?.image(url, maxPixels: maxPixels, purpose: .thumbnail, background: true)
+                self?.lock.withLock {
+                    if self?.prefetches[key]?.id == id { self?.prefetches[key] = nil }
+                }
             }
-            guard !isCancelled(),
-                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
-                    kCGImageSourceShouldCacheImmediately: true,
-                  ] as CFDictionary), !isCancelled() else { return nil }
-            let cost = image.bytesPerRow * image.height
-            if cost <= cache.totalCostLimit {
-                cache.setObject(image, forKey: key, cost: cost)
-            }
-            return image
+            prefetches[key] = (id, task)
         }
+        lock.unlock()
+        // Cancelling runs the task's cancellation handler on this thread, and that handler takes the lock.
+        dropped.forEach { $0.cancel() }
+    }
+
+    private func version(of url: URL) async -> String? {
+        let cancellation = Cancellation()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lookups.addOperation {
+                    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .fileIdentifierKey]
+                    // A request cancelled while it waited must not spend a file call, which can be slow on a network volume.
+                    guard !cancellation.isCancelled, let values = try? url.resourceValues(forKeys: keys) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+                    continuation.resume(returning: "\(values.fileIdentifier ?? 0)|\(modified)|\(values.fileSize ?? 0)")
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func decoded(
+        _ url: URL, maxPixels: Int?, version: String, thumbnail: Bool, on work: OperationQueue, background: Bool
+    ) async -> CGImage? {
+        let flightKey = "\(Self.key(url, maxPixels))|\(version)|\(thumbnail)"
+        let waiter = Waiter()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                let operation = BlockOperation { [self] in
+                    fly(flightKey, url: url, maxPixels: maxPixels, version: version, thumbnail: thumbnail)
+                }
+                if let flight = flights[flightKey] {
+                    flight.waiters.append((waiter, continuation))
+                    var enqueue = false
+                    if !background, !flight.started {
+                        flight.operation?.queuePriority = .normal
+                        // Queued for the viewer's neighbors, now wanted on screen: also queue it where it starts sooner.
+                        // Whichever operation runs first decodes, the other finds the flight started or gone.
+                        enqueue = !flight.queues.contains { $0 === work }
+                        if enqueue { flight.queues.append(work) }
+                    }
+                    lock.unlock()
+                    if enqueue { work.addOperation(operation) }
+                    return
+                }
+                let flight = Flight()
+                flight.waiters = [(waiter, continuation)]
+                flight.queues = [work]
+                operation.queuePriority = background ? .low : .normal
+                flight.operation = operation
+                flights[flightKey] = flight
+                lock.unlock()
+                work.addOperation(operation)
+            }
+        } onCancel: {
+            lock.withLock { waiter.cancelled = true }
+        }
+    }
+
+    private func fly(_ flightKey: String, url: URL, maxPixels: Int?, version: String, thumbnail: Bool) {
+        lock.lock()
+        guard let flight = flights[flightKey], !flight.started else {
+            lock.unlock()
+            return
+        }
+        // Nobody is waiting any more, for example after a fast scroll past the cell.
+        if flight.waiters.allSatisfy(\.waiter.cancelled) {
+            flights[flightKey] = nil
+            lock.unlock()
+            flight.waiters.forEach { $0.continuation.resume(returning: nil) }
+            return
+        }
+        flight.started = true
+        lock.unlock()
+
+        // A decode that has started always finishes and is cached, even if its cell has scrolled away.
+        let image = render(url, maxPixels: maxPixels, version: version, cache: thumbnail ? thumbnailCache : frameCache)
+        lock.lock()
+        flights[flightKey] = nil
+        let waiters = flight.waiters
+        lock.unlock()
+        waiters.forEach { $0.continuation.resume(returning: image) }
+    }
+
+    private func render(_ url: URL, maxPixels: Int?, version: String, cache: NSCache<NSString, Entry>) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [
+            kCGImageSourceShouldCache: false,
+        ] as CFDictionary) else { return nil }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let longEdge = max(properties?[kCGImagePropertyPixelWidth] as? Int ?? 0, properties?[kCGImagePropertyPixelHeight] as? Int ?? 0)
+        let pixelLimit = longEdge > 0 ? min(maxPixels ?? longEdge, longEdge) : maxPixels ?? 1
+
+        // Fit to Window and Actual Size of a small photo are the same pixels, so they share one entry.
+        let key = Self.key(url, maxPixels)
+        let storedKey = Self.key(url, pixelLimit)
+        if storedKey != key, let entry = cache.object(forKey: storedKey as NSString), entry.version == version {
+            share(storedKey, as: key, in: cache)
+            return entry.image
+        }
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary) else { return nil }
+        let cost = image.bytesPerRow * image.height
+        if cost <= (cache === frameCache ? largestFrame : cache.totalCostLimit) {
+            cache.setObject(Entry(image: image, version: version), forKey: storedKey as NSString, cost: cost)
+            if storedKey != key { share(storedKey, as: key, in: cache) }
+        }
+        return image
     }
 }

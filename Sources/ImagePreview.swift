@@ -138,6 +138,7 @@ struct BrowserWindow: View {
     var photoOpen: PhotoOpenDelegate? = nil
     @AppStorage("sidebarWidth") private var sidebarWidth = Self.defaultSidebar
     @AppStorage("previewHeight") private var previewHeight = Self.defaultPreview
+    @Environment(\.displayScale) private var displayScale
     @FocusState private var keyboardFocus: Bool
     @State private var browser = Browser()
     @State private var openTarget = PhotoOpenTarget()
@@ -148,6 +149,9 @@ struct BrowserWindow: View {
     @State private var pendingExport: URL?
     @State private var confirmingLocation: (prompt: PhotoFilePrompt, name: String)?
     @State private var locationBusy = false
+    @State private var loadingSlowly = false
+    @State private var settledStatus = ""
+    @State private var prefetched = PrefetchedRows()
 
     var body: some View {
         GeometryReader { geometry in
@@ -159,6 +163,10 @@ struct BrowserWindow: View {
             let columnCount = max(1, Int((gridWidth + Self.gridSpacing) / (thumbnailWidth + Self.gridSpacing)))
             let cellWidth = (gridWidth - CGFloat(columnCount - 1) * Self.gridSpacing) / CGFloat(columnCount)
             let cellHeight = (cellWidth - 10) / 1.48 + 37
+            let visibleRows = Int(geometry.size.height / (cellHeight + Self.gridSpacing)) + 1
+            // Decode thumbnails no larger than the cell needs. They cost the same time but less memory.
+            let thumbnailPixels = PhotoImages.thumbnailSizes.first { CGFloat($0) * 1.1 >= (cellWidth - 10) * displayScale }
+                ?? PhotoImages.thumbnailSizes.last ?? 512
 
             ZStack {
                 if let session = browser.session {
@@ -195,7 +203,10 @@ struct BrowserWindow: View {
                         .frame(width: Self.dividerThickness)
 
                         VStack(spacing: 0) {
-                            photoGrid(columnCount: columnCount, cellHeight: cellHeight)
+                            photoGrid(
+                                columnCount: columnCount, cellHeight: cellHeight, visibleRows: visibleRows,
+                                thumbnailPixels: thumbnailPixels
+                            )
                             pathBar
                             statusBar
                         }
@@ -250,6 +261,18 @@ struct BrowserWindow: View {
             }
         } message: { notice in
             Text(notice.message)
+        }
+        .task(id: browser.loading) {
+            // A folder that lists within a moment replaces the grid directly, without a spinner in between.
+            guard browser.loading else {
+                loadingSlowly = false
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled { loadingSlowly = true }
+        }
+        .onChange(of: status, initial: true) { _, status in
+            if !browser.loading { settledStatus = status }
         }
         .onDisappear { browser.saveState() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
@@ -317,6 +340,8 @@ struct BrowserWindow: View {
                     .clipShape(.rect(cornerRadius: 4))
                 Text(url.lastPathComponent).lineLimit(1).font(.callout.weight(.medium))
                 ratingControl(url)
+            } else if browser.loading, !loadingSlowly {
+                Color.clear
             } else {
                 Text("No Photo Selected")
                     .foregroundStyle(.secondary)
@@ -328,11 +353,15 @@ struct BrowserWindow: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func photoGrid(columnCount: Int, cellHeight: CGFloat) -> some View {
+    private func photoGrid(columnCount: Int, cellHeight: CGFloat, visibleRows: Int, thumbnailPixels: Int) -> some View {
         Group {
             if browser.loading {
-                ProgressView("Loading Photos")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if loadingSlowly {
+                    ProgressView("Loading Photos")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Color.clear
+                }
             } else if let error = browser.folderError {
                 ContentUnavailableView("Couldn’t Open Folder", systemImage: "folder.badge.questionmark", description: Text(error))
             } else if browser.ratingFilter != .all, !browser.hasRatingSnapshot {
@@ -363,7 +392,7 @@ struct BrowserWindow: View {
                         spacing: Self.gridSpacing
                     ) {
                         ForEach(browser.photos, id: \.self) { photo in
-                            thumbnail(photo, cellHeight: cellHeight)
+                            thumbnail(photo, cellHeight: cellHeight, pixels: thumbnailPixels)
                         }
                     }
                     .scrollTargetLayout()
@@ -379,10 +408,16 @@ struct BrowserWindow: View {
                     if browser.photos.indices.contains(position) {
                         browser.recordScroll(first: browser.photos[position], offset: offset - CGFloat(row) * rowHeight)
                     }
+                    prefetchThumbnails(around: row, visibleRows: visibleRows, columnCount: columnCount, pixels: thumbnailPixels)
                 }
-                .task(id: browser.gridRestoreID) {
-                    guard let target = browser.gridRestore, let position = browser.position(of: target.first) else { return }
+                // Applied in the same update as the new photos, so the grid never draws at the previous folder's offset.
+                .onChange(of: browser.gridRestoreID, initial: true) {
+                    guard let target = browser.gridRestore, let position = browser.position(of: target.first) else {
+                        prefetchThumbnails(around: 0, visibleRows: visibleRows, columnCount: columnCount, pixels: thumbnailPixels)
+                        return
+                    }
                     let row = position / columnCount
+                    prefetchThumbnails(around: row, visibleRows: visibleRows, columnCount: columnCount, pixels: thumbnailPixels)
                     let offset = CGFloat(row) * (cellHeight + Self.gridSpacing) + target.offset
                     if browser.gridRevealOnly {
                         if row == 0 { gridPosition.scrollTo(edge: .top) }
@@ -400,13 +435,27 @@ struct BrowserWindow: View {
         .background(Color(nsColor: .textBackgroundColor))
     }
 
-    private func thumbnail(_ url: URL, cellHeight: CGFloat) -> some View {
+    /// Asks for the rows one screen above and two screens below the first visible row.
+    private func prefetchThumbnails(around row: Int, visibleRows: Int, columnCount: Int, pixels: Int) {
+        let photos = browser.photos
+        let first = min(photos.count, max(0, row - visibleRows) * columnCount)
+        let start = min(photos.count, row * columnCount)
+        let last = min(photos.count, (row + 2 * visibleRows) * columnCount)
+        let rows = PrefetchedRows.Window(
+            first: first, last: last, pixels: pixels, revision: browser.photoRevision, restore: browser.gridRestoreID
+        )
+        guard rows != prefetched.window else { return }
+        prefetched.window = rows
+        PhotoImages.shared.prefetchThumbnails(Array(photos[start..<last]) + photos[first..<start].reversed(), maxPixels: pixels)
+    }
+
+    private func thumbnail(_ url: URL, cellHeight: CGFloat, pixels: Int) -> some View {
         let selected = browser.selected.contains(url)
         let active = browser.active == url
         let rating = browser.rating(of: url)
 
         return VStack(spacing: 6) {
-            PhotoView(url: url, maxPixels: 512, thumbnail: true, revision: browser.photoRevision)
+            PhotoView(url: url, maxPixels: pixels, thumbnail: true, revision: browser.photoRevision)
                 .frame(maxWidth: .infinity)
                 .frame(height: cellHeight - 37)
                 .background(.quaternary.opacity(0.35))
@@ -486,7 +535,7 @@ struct BrowserWindow: View {
             Divider()
             HStack(spacing: 10) {
                 Spacer()
-                Text(status)
+                Text(browser.loading && !loadingSlowly ? settledStatus : status)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)
                 Image(systemName: "photo").accessibilityHidden(true)
@@ -713,6 +762,19 @@ struct BrowserWindow: View {
         }
         return .handled
     }
+}
+
+/// The thumbnail rows last requested ahead of scrolling. A reference, so updating it does not redraw the window.
+private final class PrefetchedRows {
+    struct Window: Equatable {
+        let first: Int
+        let last: Int
+        let pixels: Int
+        let revision: Int
+        let restore: Int
+    }
+
+    var window: Window?
 }
 
 private struct EditPhotoCommand {

@@ -55,6 +55,7 @@ final class Browser {
     @ObservationIgnored private var exportRefresh: Task<Void, Never>?
     @ObservationIgnored private var volumesRequest: Task<Void, Never>?
     @ObservationIgnored private var pendingVolumeChanges: Set<URL> = []
+    @ObservationIgnored private var volumesKnown = false
     @ObservationIgnored private var childTasks: [URL: Task<Void, Never>] = [:]
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var gridLocation: GridLocation?
@@ -263,7 +264,11 @@ final class Browser {
             self.roots = [self.disk] + self.volumeNames.keys.sorted {
                 self.folderName($0).localizedStandardCompare(self.folderName($1)) == .orderedAscending
             }.filter { $0 != self.samples } + [self.samples].compactMap { $0 }
-            let changedVolumes = previous.symmetricDifference(self.volumeNames.keys).union(self.pendingVolumeChanges)
+            // The first scan only learns which volumes exist. Treating them as changed would reload a folder that just opened.
+            let appeared = self.volumesKnown ? previous.symmetricDifference(self.volumeNames.keys) : []
+            if !self.volumesKnown, self.folderError != nil { self.refresh() }
+            self.volumesKnown = true
+            let changedVolumes = appeared.union(self.pendingVolumeChanges)
             self.pendingVolumeChanges.removeAll()
             for volume in changedVolumes { self.invalidateVolume(volume) }
             if !changedVolumes.isEmpty {
@@ -369,6 +374,13 @@ final class Browser {
         if !keepViewer { session = nil }
         photoRevision += 1
         let includeHidden = showHidden
+        // A folder whose listing is still in memory is shown in this same update, with no loading state in between.
+        if !force, ratingFilter == .all, let contents = listings.cached(url, includeHidden: includeHidden) {
+            launchFolder = nil
+            show(contents, in: url)
+            folderRequest = Task { [weak self] in await self?.reloadRatings(for: url) }
+            return
+        }
         folderRequest = Task { [weak self, listings] in
             let result = await listings.read(url, includeHidden: includeHidden, force: force)
             guard !Task.isCancelled, let self, let result else { return }
@@ -383,20 +395,7 @@ final class Browser {
                         guard !Task.isCancelled else { return }
                     }
                 }
-                self.children[url] = contents.folders
-                let path = self.path(to: url)
-                self.revealedChildren = Dictionary(uniqueKeysWithValues: zip(path, path.dropFirst()))
-                self.loadedFolder = url
-                self.allPhotos = self.ascending ? contents.photos : contents.photos.reversed()
-                let reveal = self.openedPhotoReveal?.selection
-                self.openedPhotoReveal = nil
-                if let reveal {
-                    _ = self.clearRatingFilterHiding(reveal.files, in: url)
-                }
-                self.replacePhotos(self.filteredPhotos)
-                self.restoreSelection(reveal ?? self.memories[url])
-                self.loading = false
-                self.saveState()
+                self.show(contents, in: url)
                 if !self.hasRatingSnapshot { await self.reloadRatings(for: url) }
             case let .failure(error):
                 // The remembered folder was deleted or moved: start in the nearest folder that is left.
@@ -417,6 +416,23 @@ final class Browser {
                 self.saveState()
             }
         }
+    }
+
+    private func show(_ contents: FolderContents, in url: URL) {
+        children[url] = contents.folders
+        let path = path(to: url)
+        revealedChildren = Dictionary(uniqueKeysWithValues: zip(path, path.dropFirst()))
+        loadedFolder = url
+        allPhotos = ascending ? contents.photos : contents.photos.reversed()
+        let reveal = openedPhotoReveal?.selection
+        openedPhotoReveal = nil
+        if let reveal {
+            _ = clearRatingFilterHiding(reveal.files, in: url)
+        }
+        replacePhotos(filteredPhotos)
+        restoreSelection(reveal ?? memories[url])
+        loading = false
+        saveState()
     }
 
     private func replacePhotos(_ photos: [URL]) {

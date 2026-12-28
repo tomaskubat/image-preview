@@ -37,3 +37,19 @@ Stejný stroj, stejné rozměry a počty JPEGů a pět párů na každou velikos
 | 10 000 | 330,28 / 343,61 | 397,59 / 409,73 | 0,16 / 0,19 | 0,50 / 0,59 | 145,16 / 145,56 |
 
 Oba cíle datové vrstvy prošly. V této zkoušce se všech 30 požadovaných miniatur při návratu vešlo do paměťové cache. Měření nepokrývá navigaci oknem, načítání SQLite hodnocení, SwiftUI, posouvání ani render celé aplikace.
+
+## Snímky obrazovky a návrat ve složce
+
+Stejný stroj, 28. 12. 2026. Fixture tvoří 280 PNG s průhledností o rozměru 2400 × 1950 px, 151 až 153 kB na soubor. U PNG stojí každý náhled plné dekódování zdroje, takže menší cílová velikost dekódování nezrychlí. Test naplní první výřez 56 dlaždic, projde celou složku po výřezech a vrátí se na první výřez. Tři běhy, časy v ms, uvedený je medián. Původní kód je revize `00e5e16`.
+
+| Kód | Náhled | První výřez | Celá složka | Návrat na první výřez |
+|---|---:|---:|---:|---:|
+| Původní | 512 px | 522,6 | 2 577,1 | 516,5 |
+| Nový | 512 px | 286,6 | 1 408,7 | 0,8 |
+| Nový | 320 px | 285,5 | 1 386,1 | 0,8 |
+
+Původní kód dekódoval tři náhledy současně a všechny dekódované obrázky sdílely jednu cache s limitem 96 MiB. Náhled 512 px tohoto snímku má 852 kB, takže se jich vešlo asi 118 z 280 a návrat nahoru dekódoval celý výřez znovu. Dlaždice navíc při odrolování svůj obrázek zahodila a hotový náhled čekal ve frontě za rozpracovanými dekódováními.
+
+Nový kód má pro náhledy vlastní cache s limitem podle paměti stroje (192 až 768 MiB) a obrázek z paměti vrací synchronně při stavbě dlaždice. Dekóduje nejvýše šest náhledů současně, požadavky na stejný soubor sdílejí jedno dekódování a započaté dekódování se dokončí a uloží, i když dlaždice mezitím zmizela. Mřížka žádá náhled 320 nebo 512 px podle velikosti dlaždice a přednačítá řady jednu obrazovku nad a dvě pod výřezem. Na skutečné složce 276 snímků obrazovky (medián 2,8 MP, největší 24,9 MP) trvá jedno dekódování typicky 17 ms a nejvýše 253 ms.
+
+Měření pokrývá datovou vrstvu. První zobrazení složky po spuštění aplikace stále platí plné dekódování, protože náhledy se neukládají na disk. Scénář je součástí `make benchmark`.

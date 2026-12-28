@@ -85,14 +85,17 @@ struct PhotoView: View {
 
     var body: some View {
         let request = Request(url: url, maxPixels: maxPixels, revision: revision)
+        let loaded = displayedRequest == request
+        // An image that memory already holds is drawn in the first frame. The task below confirms it against the file.
+        let shown = loaded ? image : remembered
         Group {
-            if displayedRequest == request, let image {
+            if let shown {
                 Group {
                     if maxPixels == nil {
-                        Image(decorative: image, scale: displayScale)
+                        Image(decorative: shown, scale: displayScale)
                     } else {
                         GeometryReader { geometry in
-                            Image(decorative: image, scale: 1)
+                            Image(decorative: shown, scale: 1)
                                 .resizable()
                                 .scaledToFit()
                                 .frame(width: geometry.size.width, height: geometry.size.height)
@@ -100,7 +103,7 @@ struct PhotoView: View {
                     }
                 }
                 .accessibilityLabel(url.lastPathComponent)
-            } else if displayedRequest == request {
+            } else if loaded {
                 VStack(spacing: 6) {
                     Image(systemName: "photo.badge.exclamationmark")
                     if showsErrorMessage {
@@ -121,6 +124,7 @@ struct PhotoView: View {
         .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
         .task(id: thumbnail && !visible ? nil : request) {
             if thumbnail && !visible {
+                // An off-screen cell keeps no image of its own, so only the cache's budget holds thumbnails.
                 image = nil
                 displayedRequest = nil
                 return
@@ -130,6 +134,14 @@ struct PhotoView: View {
             image = result
             displayedRequest = request
         }
+    }
+
+    private var remembered: CGImage? {
+        let images = PhotoImages.shared
+        guard let maxPixels else { return images.cachedFrame(url, maxPixels: nil) }
+        if thumbnail { return images.cachedThumbnail(url, maxPixels: maxPixels) }
+        // The sidebar preview starts from the grid thumbnail and sharpens when its own frame is decoded.
+        return images.cachedFrame(url, maxPixels: maxPixels) ?? images.cachedThumbnail(url, maxPixels: maxPixels)
     }
 
     private struct Request: Equatable {
