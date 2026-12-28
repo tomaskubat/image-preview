@@ -69,7 +69,7 @@ Rate the current photo using the star controls or number keys 1–5. Press 0 to 
 
 Right-click a thumbnail or the preview pane for the commands of a photo. **Rename…** and **Move To…** work on individual photos outside Samples. These operations affect real files and require confirmation. They preserve the extension and refuse to replace an existing destination. Move To is limited to the same volume. Dragging a thumbnail onto a folder in the tree or in the favorites asks for the same move. Use copies for testing.
 
-Ratings are stored in `~/Library/Application Support/Image Preview/Ratings.sqlite3`. They follow changes made through Image Preview. External file moves, replaced files and volumes mounted under a different identity can lose the association. Ratings are kept outside the original photos.
+A rating is written to the photo file as the extended attribute `com.apple.metadata:kMDItemStarRating`, which Spotlight reads. The attribute is not part of the image data, so the file's contents stay byte-identical. It follows the file when Finder moves, renames or copies it, and a rating changed in another program shows up in the grid. Volumes that keep no extended attributes, such as FAT and exFAT disks or most cloud folders, lose it. For those and for the bundled samples the rating is kept in `~/Library/Application Support/Image Preview/Ratings.sqlite3`. Ratings from earlier versions move from that database onto their files when a folder is opened.
 
 ## Resize, export and duplicate
 

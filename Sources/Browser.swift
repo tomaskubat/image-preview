@@ -485,6 +485,11 @@ final class Browser {
             // A folder that went away is read through the normal path, which reports it as unavailable.
             if FileManager.default.fileExists(atPath: directory.path) { didChangeFiles(in: directory) } else { refresh() }
         }
+        // A rating given in another program is an attribute of the file.
+        if !change.attributes.isEmpty {
+            forgetRatings(in: [organizationPath(directory)])
+            Task { [weak self] in await self?.reloadRatings(for: directory) }
+        }
         // A photo written in place keeps its row in the grid and is drawn again from the new file.
         if !change.modified.isEmpty, photos.contains(where: { change.modified.contains($0.lastPathComponent) }) {
             photoRevision += 1

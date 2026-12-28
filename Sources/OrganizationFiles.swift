@@ -78,7 +78,7 @@ struct PhotoOrganizationUpdate: Sendable {
 actor PhotoOrganization {
     private static let persistent = PhotoOrganization(databaseURL: FileManager.default.urls(
         for: .applicationSupportDirectory, in: .userDomainMask
-    )[0].appendingPathComponent("Image Preview/Ratings.sqlite3"))
+    )[0].appendingPathComponent("Image Preview/Ratings.sqlite3"), writesAttributes: true)
     private static let testing = PhotoOrganization(databaseURL: nil)
 
     static func shared(testMode: Bool) -> PhotoOrganization {
@@ -91,32 +91,68 @@ actor PhotoOrganization {
 
     private let databaseURL: URL?
     private let samples: URL?
+    /// Ratings are written to the photo files as an attribute. A test session leaves the files alone
+    /// and keeps its ratings in memory.
+    private let writesAttributes: Bool
     private var database: RatingsDatabase?
     private var observers: [UUID: AsyncStream<PhotoOrganizationUpdate>.Continuation] = [:]
 
-    init(databaseURL: URL?, samples: URL? = Bundle.main.resourceURL?.appendingPathComponent("Samples", isDirectory: true)) {
+    init(
+        databaseURL: URL?, samples: URL? = Bundle.main.resourceURL?.appendingPathComponent("Samples", isDirectory: true),
+        writesAttributes: Bool = false
+    ) {
         self.databaseURL = databaseURL
         self.samples = samples
+        self.writesAttributes = writesAttributes
     }
 
+    /// The ratings of the photos in a folder. A rating on the file itself comes first. The database holds
+    /// the ratings of files that cannot carry one, and those given before ratings moved to the files.
     func ratings(in folder: URL) throws -> FolderRatings {
         try Task.checkCancellation()
-        let records = try ratingDatabase().ratings(in: organizationPath(folder))
-        guard !records.isEmpty else { return FolderRatings() }
+        let database = try ratingDatabase()
+        let records = try database.ratings(in: organizationPath(folder))
         try Task.checkCancellation()
         let directory = try PhotoDirectory(folder)
         var matches: [String: PhotoRating] = [:]
-        for (name, record) in records {
+        var stored: [String: String] = [:]
+        for (name, record) in records where record.rating != .unrated {
             try Task.checkCancellation()
-            if (try? directory.fileVersion(name).ratingIdentity) == record.fileIdentity { matches[name] = record.rating }
+            if (try? directory.fileVersion(name).ratingIdentity) == record.fileIdentity {
+                matches[name] = record.rating
+                stored[name] = record.fileIdentity
+            }
+        }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let writes = writesAttributes && !((try? directory.isWithin(samples)) ?? true)
+        for name in names where !name.hasPrefix(".") {
+            try Task.checkCancellation()
+            let path = directory.path + "/" + name
+            if let rating = RatingAttribute.read(path) {
+                matches[name] = rating
+            } else if writes, let rating = matches[name], let identity = stored[name], RatingAttribute.write(rating, to: path) {
+                // An earlier rating moves from the database onto its file, where it survives a move in Finder.
+                try? database.set(.unrated, in: directory.path, name: name, fileIdentity: identity)
+            }
         }
         return FolderRatings(matches)
     }
 
     func setRating(_ rating: PhotoRating, for photo: URL, origin: UUID? = nil) throws {
         let directory = try PhotoDirectory(photo.deletingLastPathComponent())
-        let version = try directory.fileVersion(photo.lastPathComponent)
-        try ratingDatabase().set(rating, in: directory.path, name: photo.lastPathComponent, fileIdentity: version.ratingIdentity)
+        let name = photo.lastPathComponent
+        let version = try directory.fileVersion(name)
+        let path = directory.path + "/" + name
+        let writes = writesAttributes && !((try? directory.isWithin(samples)) ?? true)
+        if writes, RatingAttribute.write(rating, to: path) {
+            // The file carries the rating now, so the database keeps none for it.
+            try? ratingDatabase().set(.unrated, in: directory.path, name: name, fileIdentity: version.ratingIdentity)
+        } else {
+            // The file cannot take the rating, or must not be touched: it stays in the database, and a rating
+            // left on the file from before must not answer for it.
+            if writes || RatingAttribute.read(path) != nil { _ = RatingAttribute.write(.unrated, to: path) }
+            try ratingDatabase().set(rating, in: directory.path, name: name, fileIdentity: version.ratingIdentity)
+        }
         publish(.rating(photo), origin: origin)
     }
 
@@ -286,6 +322,12 @@ private final class PhotoDirectory {
         guard renameatx_np(descriptor, original, destination.descriptor, name, flags) == 0 else {
             throw PhotoOrganizationError(errno: errno)
         }
+    }
+
+    /// A folder that is not set is never an ancestor.
+    func isWithin(_ protectedDirectory: URL?) throws -> Bool {
+        guard let protectedDirectory else { return false }
+        return try isWithin(protectedDirectory)
     }
 
     func isWithin(_ protectedDirectory: URL) throws -> Bool {

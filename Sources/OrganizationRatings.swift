@@ -13,6 +13,35 @@ enum PhotoRating: Int, CaseIterable, Sendable {
     }
 }
 
+/// A rating kept on the photo file itself, in the extended attribute Spotlight reads as `kMDItemStarRating`.
+/// The attribute is not part of the file's contents, and it follows the file when Finder moves or copies it.
+enum RatingAttribute {
+    static let name = "com.apple.metadata:kMDItemStarRating"
+
+    /// The rating on the file, or nil when the file carries none.
+    static func read(_ path: String) -> PhotoRating? {
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let length = getxattr(path, name, &buffer, buffer.count, 0, XATTR_NOFOLLOW)
+        guard length > 0,
+              let value = try? PropertyListSerialization.propertyList(from: Data(buffer[..<length]), format: nil) as? NSNumber
+        else { return nil }
+        let stars = Int(value.doubleValue.rounded())
+        return stars >= 1 ? PhotoRating(rawValue: min(stars, 5)) : nil
+    }
+
+    /// Writes the rating, or removes the attribute for an unrated photo. False when the volume keeps no attributes
+    /// or the file cannot be written.
+    static func write(_ rating: PhotoRating, to path: String) -> Bool {
+        if rating == .unrated {
+            return removexattr(path, name, XATTR_NOFOLLOW) == 0 || errno == ENOATTR
+        }
+        guard let data = try? PropertyListSerialization.data(
+            fromPropertyList: NSNumber(value: rating.rawValue), format: .binary, options: 0
+        ) else { return false }
+        return data.withUnsafeBytes { setxattr(path, name, $0.baseAddress, data.count, 0, XATTR_NOFOLLOW) == 0 }
+    }
+}
+
 enum PhotoRatingFilter: Hashable, Sendable {
     case all
     case rating(PhotoRating)

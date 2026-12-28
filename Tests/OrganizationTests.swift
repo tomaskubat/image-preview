@@ -24,6 +24,7 @@ struct OrganizationTests {
         try makeImage(plain, type: .png, withEXIF: false)
 
         try await checkMetadata(photo: photo, plain: plain, bytes: bytes, source: source)
+        try await checkRatingAttributes(in: fixture)
         try await organization.setRating(.five, for: photo)
         let restored = PhotoOrganization(databaseURL: library, samples: samples)
         let ratings = try await restored.ratings(in: source)
@@ -191,6 +192,56 @@ struct OrganizationTests {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         guard predicate() else { fatalError("the browser did not reach the expected state. \(diagnostic())", line: line) }
+    }
+
+    /// Ratings written to the files themselves, which is how the app outside a test session keeps them.
+    private static func checkRatingAttributes(in fixture: URL) async throws {
+        let files = FileManager.default
+        let album = try directory("Rated", in: fixture)
+        let elsewhere = try directory("Rated Elsewhere", in: fixture)
+        let database = fixture.appendingPathComponent("Support/Portable.sqlite3")
+        let photo = album.appendingPathComponent("Portable.jpg")
+        let earlier = album.appendingPathComponent("Earlier.jpg")
+        try makeImage(photo, type: .jpeg, withEXIF: false)
+        try makeImage(earlier, type: .jpeg, withEXIF: false)
+        let bytes = try Data(contentsOf: photo)
+
+        // A rating from before lives in the database only.
+        try await PhotoOrganization(databaseURL: database, samples: nil).setRating(.two, for: earlier)
+        expect(RatingAttribute.read(earlier.path) == nil, "a session that leaves files alone writes no attribute")
+
+        let portable = PhotoOrganization(databaseURL: database, samples: nil, writesAttributes: true)
+        try await portable.setRating(.four, for: photo)
+        expect(RatingAttribute.read(photo.path) == .four, "a rating is written to the file as an attribute")
+        let after = try Data(contentsOf: photo)
+        expect(after == bytes, "the attribute leaves the photo's bytes unchanged")
+        var ratings = try await portable.ratings(in: album)
+        expect(ratings[photo] == .four && ratings[earlier] == .two, "ratings come from the file and from the database")
+        expect(RatingAttribute.read(earlier.path) == .two, "an earlier rating moves onto its file when the folder is read")
+
+        // Moved and renamed by another program: the rating goes with the file, with no help from the database.
+        let moved = elsewhere.appendingPathComponent("Renamed outside.jpg")
+        try files.moveItem(at: photo, to: moved)
+        let fresh = PhotoOrganization(databaseURL: nil, samples: nil, writesAttributes: true)
+        ratings = try await fresh.ratings(in: elsewhere)
+        expect(ratings[moved] == .four, "a rating survives a move and a rename made outside the app")
+        let copy = elsewhere.appendingPathComponent("Copied outside.jpg")
+        try files.copyItem(at: moved, to: copy)
+        ratings = try await fresh.ratings(in: elsewhere)
+        expect(ratings[copy] == .four, "a copy made in Finder keeps the rating")
+
+        try await fresh.setRating(.unrated, for: moved)
+        expect(RatingAttribute.read(moved.path) == nil, "clearing a rating removes the attribute")
+        ratings = try await portable.ratings(in: album)
+        expect(ratings[earlier] == .two, "the migrated rating is still read")
+        try await portable.setRating(.unrated, for: earlier)
+        ratings = try await PhotoOrganization(databaseURL: database, samples: nil).ratings(in: album)
+        expect(ratings[earlier] == .unrated, "a cleared rating does not come back from the database")
+
+        // A rating written by another program, as a number that is not a whole star.
+        let foreign = try PropertyListSerialization.data(fromPropertyList: NSNumber(value: 4.6), format: .binary, options: 0)
+        _ = foreign.withUnsafeBytes { setxattr(copy.path, RatingAttribute.name, $0.baseAddress, foreign.count, 0, 0) }
+        expect(RatingAttribute.read(copy.path) == .five, "a foreign rating is rounded to whole stars")
     }
 
     private static func checkMetadata(photo: URL, plain: URL, bytes: Data, source: URL) async throws {
