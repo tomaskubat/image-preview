@@ -116,7 +116,16 @@ final class Browser {
     private(set) var favorites: [URL] = []
     /// The photo being dragged out of the grid. A folder row accepts a drop only while this is set,
     /// so a file dragged in from another app is never moved.
-    @ObservationIgnored var draggedPhoto: URL?
+    @ObservationIgnored var draggedPhoto: URL? {
+        didSet {
+            // Decided once when the drag starts. The folder rows ask on every move of the pointer.
+            dragCanMove = draggedPhoto.map { photo in
+                session == nil && selected.count > 1 && selected.contains(photo)
+                    ? canMove(photos.filter(selected.contains)) : canChangeLocation(of: photo)
+            } ?? false
+        }
+    }
+    @ObservationIgnored private var dragCanMove = false
 
     private struct Selection: Codable {
         let files: Set<URL>
@@ -441,7 +450,7 @@ final class Browser {
             var outcome = FileOutcome<URL>()
             for file in files {
                 do {
-                    try FileManager.default.moveItem(at: file.trashed, to: file.original)
+                    try moveWithoutReplacing(file.trashed, to: file.original)
                     outcome.done.append(file.original)
                 } catch {
                     outcome.failure = outcome.failure ?? error.localizedDescription
@@ -460,9 +469,9 @@ final class Browser {
         let displaced = try await Task.detached(priority: .userInitiated) { [moveToTrash] in
             let trashed = try moveToTrash(photo)
             do {
-                try FileManager.default.moveItem(at: replacement, to: photo)
+                try moveWithoutReplacing(replacement, to: photo)
             } catch {
-                try? FileManager.default.moveItem(at: trashed, to: photo)
+                try? moveWithoutReplacing(trashed, to: photo)
                 throw error
             }
             return TrashedFile(original: photo, trashed: trashed)
@@ -477,10 +486,15 @@ final class Browser {
     /// Moves or renames a photo. Its rating goes with it and other windows hear of the change.
     /// The video of a Live Photo follows under the photo's new name. If it cannot, the photo goes back.
     /// `expecting` is the file as the user saw it when confirming. A file that changed since is left alone.
-    func relocate(_ photo: URL, to destination: URL, expecting: PhotoFileSelection? = nil) async throws {
-        let video = await Task.detached(priority: .userInitiated) { LivePhoto.video(of: photo) }.value
+    /// Returns the move of the video, so an undo takes back exactly the files this step moved and does not
+    /// look for a video again in the place the photo went to.
+    @discardableResult
+    func relocate(
+        _ photo: URL, to destination: URL, expecting: PhotoFileSelection? = nil, takingVideo: Bool = true
+    ) async throws -> (from: URL, to: URL)? {
+        let video = takingVideo ? await Task.detached(priority: .userInitiated) { LivePhoto.video(of: photo) }.value : nil
         try await relocateFile(photo, to: destination, expecting: expecting)
-        guard let video else { return }
+        guard let video else { return nil }
         let videoDestination = destination.deletingPathExtension().appendingPathExtension(video.pathExtension)
         do {
             try await relocateFile(video, to: videoDestination)
@@ -488,6 +502,7 @@ final class Browser {
             try? await relocateFile(destination, to: photo)
             throw PhotoOrganizationError.livePhotoVideo
         }
+        return (video, videoDestination)
     }
 
     private func relocateFile(_ file: URL, to destination: URL, expecting: PhotoFileSelection? = nil) async throws {
@@ -500,7 +515,11 @@ final class Browser {
         let folder = destination.deletingLastPathComponent()
         let change: PhotoLocationChange
         if organizationPath(file.deletingLastPathComponent()) == organizationPath(folder) {
-            change = try await organization.rename(selection, to: PhotoFileSelection.nameStem(of: destination), origin: organizationOrigin)
+            // The new name without the file's own extension. A name with a dot in it is not cut at that dot.
+            let name = destination.lastPathComponent
+            let suffix = file.pathExtension.isEmpty ? "" : "." + file.pathExtension
+            let stem = suffix.isEmpty ? name : name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : PhotoFileSelection.nameStem(of: destination)
+            change = try await organization.rename(selection, to: stem, origin: organizationOrigin)
         } else {
             guard file.lastPathComponent == destination.lastPathComponent else { throw PhotoOrganizationError.unavailable }
             change = try await organization.move(selection, to: folder, origin: organizationOrigin)
@@ -942,7 +961,7 @@ final class Browser {
 
     /// Whether dropping the dragged photo on a folder would move it there.
     func canMoveDraggedPhoto(to destination: URL) -> Bool {
-        guard let photo = draggedPhoto, canChangeLocation(of: photo) else { return false }
+        guard let photo = draggedPhoto, dragCanMove else { return false }
         return folderURL(photo.deletingLastPathComponent()) != folderURL(destination)
     }
 
@@ -1300,6 +1319,30 @@ private final class FirstToFinish {
     func finished() {
         continuation?.resume()
         continuation = nil
+    }
+}
+
+/// Moves a file to a name that must be free. A file that appears there in the meantime is never replaced,
+/// which a check followed by a plain rename cannot promise.
+func moveWithoutReplacing(_ source: URL, to destination: URL) throws {
+    if renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+    if errno == EEXIST {
+        throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: destination.path])
+    }
+    // Another volume, or a file system without the exclusive rename: Foundation copies or reports the reason.
+    try FileManager.default.moveItem(at: source, to: destination)
+}
+
+/// Which file a path pointed at when a command made it. Undo touches the path only while it still holds that file.
+struct FileIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+
+    init?(_ file: URL) {
+        var info = stat()
+        guard lstat(file.path, &info) == 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
     }
 }
 

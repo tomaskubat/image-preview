@@ -265,6 +265,18 @@ struct OrganizationTests {
         let foreign = try PropertyListSerialization.data(fromPropertyList: NSNumber(value: 4.6), format: .binary, options: 0)
         _ = foreign.withUnsafeBytes { setxattr(copy.path, RatingAttribute.name, $0.baseAddress, foreign.count, 0, 0) }
         expect(RatingAttribute.read(copy.path) == .five, "a foreign rating is rounded to whole stars")
+        // Numbers that cannot be a rating must not stop the app, which reads this attribute for every file of a folder.
+        for hostile in [Double.nan, .infinity, -.infinity, 1e300, -3, 0.2] {
+            let data = try PropertyListSerialization.data(fromPropertyList: NSNumber(value: hostile), format: .binary, options: 0)
+            _ = data.withUnsafeBytes { setxattr(copy.path, RatingAttribute.name, $0.baseAddress, data.count, 0, 0) }
+            let read = RatingAttribute.read(copy.path)
+            expect(read == (hostile.isFinite && hostile > 5 ? .five : nil), "a rating of \(hostile) is read safely")
+        }
+        let text = try PropertyListSerialization.data(fromPropertyList: "five", format: .binary, options: 0)
+        _ = text.withUnsafeBytes { setxattr(copy.path, RatingAttribute.name, $0.baseAddress, text.count, 0, 0) }
+        expect(RatingAttribute.read(copy.path) == nil, "an attribute that is not a number is no rating")
+        ratings = try await fresh.ratings(in: elsewhere)
+        expect(ratings[copy] == .unrated, "a folder with a broken rating still opens")
     }
 
     private static func checkMetadata(photo: URL, plain: URL, bytes: Data, source: URL) async throws {

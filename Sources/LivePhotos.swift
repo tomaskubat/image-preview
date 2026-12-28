@@ -33,7 +33,10 @@ enum LivePhoto {
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         var path = [CChar](repeating: 0, count: Int(PATH_MAX))
         guard fcntl(descriptor, F_GETPATH, &path) == 0 else { return file.lastPathComponent }
-        return URL(fileURLWithPath: String(cString: path), isDirectory: false).lastPathComponent
+        // A file with several hard links can be reported under another of its names. Only another spelling
+        // of the name that was asked for is taken.
+        let stored = URL(fileURLWithPath: String(cString: path), isDirectory: false).lastPathComponent
+        return stored.compare(file.lastPathComponent, options: .caseInsensitive) == .orderedSame ? stored : file.lastPathComponent
     }
 
     /// The Apple maker note holds the pair's identifier under the key 17.

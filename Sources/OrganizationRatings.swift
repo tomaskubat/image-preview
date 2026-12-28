@@ -25,8 +25,11 @@ enum RatingAttribute {
         guard length > 0,
               let value = try? PropertyListSerialization.propertyList(from: Data(buffer[..<length]), format: nil) as? NSNumber
         else { return nil }
-        let stars = Int(value.doubleValue.rounded())
-        return stars >= 1 ? PhotoRating(rawValue: min(stars, 5)) : nil
+        // The attribute is written by other programs and travels in archives, so any number can be in it.
+        // Converting a value that is not finite or does not fit an Int would stop the app.
+        let stars = value.doubleValue
+        guard stars.isFinite, stars >= 0.5 else { return nil }
+        return PhotoRating(rawValue: Int(min(stars, 5).rounded()))
     }
 
     /// Writes the rating, or removes the attribute for an unrated photo. False when the volume keeps no attributes

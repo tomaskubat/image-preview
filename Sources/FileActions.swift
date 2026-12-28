@@ -61,14 +61,39 @@ private enum FileChange {
     case moved([(from: URL, to: URL)])
     case trashed([Browser.TrashedFile])
     /// Files that did not exist before: copies, exports, or files put back from the Trash.
-    case created([URL])
+    case created([Made])
     /// Photos replaced by another version. The earlier version of each is in the Trash.
-    case replaced([Browser.TrashedFile])
+    case replaced([Replaced])
+
+    /// A file a command made, and which file that was. Undo leaves the path alone if something else is there now.
+    struct Made {
+        let file: URL
+        let identity: FileIdentity?
+
+        init(_ file: URL) {
+            self.file = file
+            identity = FileIdentity(file)
+        }
+    }
+
+    struct Replaced {
+        let displaced: Browser.TrashedFile
+        /// The file that stands in the photo's place since the swap.
+        let current: FileIdentity?
+
+        init(_ displaced: Browser.TrashedFile) {
+            self.displaced = displaced
+            current = FileIdentity(displaced.original)
+        }
+    }
+
+    static func made(_ files: [URL]) -> FileChange { .created(files.map(Made.init)) }
 
     var isEmpty: Bool {
         switch self {
         case let .moved(pairs): pairs.isEmpty
-        case let .trashed(files), let .replaced(files): files.isEmpty
+        case let .trashed(files): files.isEmpty
+        case let .replaced(files): files.isEmpty
         case let .created(files): files.isEmpty
         }
     }
@@ -170,8 +195,8 @@ final class PhotoFileActions {
                 }
                 actions.advance()
             }
-            if let last = copies.last { browser.didDuplicate(as: last) }
-            return (.created(copies), failure)
+            if let last = copies.last(where: { !$0.pathExtension.lowercased().hasPrefix("mov") }) { browser.didDuplicate(as: last) }
+            return (.made(copies), failure)
         }
     }
 
@@ -248,30 +273,46 @@ final class PhotoFileActions {
     private func revert(_ change: FileChange, in browser: Browser) async -> (FileChange, String?) {
         switch change {
         case let .moved(pairs):
-            return await relocate(pairs.reversed().map { ($0.to, $0.from) }, in: browser)
+            // The pairs already name every file the step moved, the video of a Live Photo included.
+            return await relocate(pairs.reversed().map { ($0.to, $0.from) }, takingVideos: false, in: browser)
         case let .trashed(files):
             let outcome = await browser.restore(files)
-            return (.created(outcome.done), outcome.failure)
+            return (.made(outcome.done), outcome.failure)
         case let .created(files):
-            let outcome = await browser.trashFiles(files)
-            return (.trashed(outcome.done), outcome.failure)
+            // Only the files the step made go to the Trash. A path that holds another file by now is left alone.
+            let unchanged = files.filter { $0.identity != nil && FileIdentity($0.file) == $0.identity }
+            let outcome = await browser.trashFiles(unchanged.map(\.file))
+            return (.trashed(outcome.done), outcome.failure ?? Self.changedNote(files.count - unchanged.count))
         case let .replaced(files):
-            var swapped: [Browser.TrashedFile] = []
+            var swapped: [FileChange.Replaced] = []
             var failure: String?
+            var changed = 0
             for file in files {
+                guard file.current != nil, FileIdentity(file.displaced.original) == file.current else {
+                    changed += 1
+                    continue
+                }
                 do {
-                    swapped.append(try await browser.replace(file.original, with: file.trashed))
+                    swapped.append(.init(try await browser.replace(file.displaced.original, with: file.displaced.trashed)))
                 } catch {
                     failure = failure ?? error.localizedDescription
                 }
             }
-            browser.filesChanged(in: files.map { $0.original.deletingLastPathComponent() })
-            return (.replaced(swapped), failure)
+            browser.filesChanged(in: files.map { $0.displaced.original.deletingLastPathComponent() })
+            return (.replaced(swapped), failure ?? Self.changedNote(changed))
+        }
+    }
+
+    private static func changedNote(_ count: Int) -> String? {
+        switch count {
+        case 0: nil
+        case 1: "One file has changed since then and was left as it is."
+        default: "\(count) files have changed since then and were left as they are."
         }
     }
 
     private func relocate(
-        _ moves: [(URL, URL)], expecting: PhotoFileSelection? = nil, in browser: Browser
+        _ moves: [(URL, URL)], expecting: PhotoFileSelection? = nil, takingVideos: Bool = true, in browser: Browser
     ) async -> (FileChange, String?) {
         var done: [(from: URL, to: URL)] = []
         var failure: String?
@@ -279,8 +320,11 @@ final class PhotoFileActions {
             for (source, destination) in moves {
                 if shouldStop { break }
                 do {
-                    try await browser.relocate(source, to: destination, expecting: moves.count == 1 ? expecting : nil)
+                    let video = try await browser.relocate(
+                        source, to: destination, expecting: moves.count == 1 ? expecting : nil, takingVideo: takingVideos
+                    )
                     done.append((source, destination))
+                    if let video { done.append(video) }
                 } catch {
                     failure = failure ?? error.localizedDescription
                 }
@@ -294,7 +338,7 @@ final class PhotoFileActions {
 
     private func convert(_ request: PhotoConversionRequest, in browser: Browser) async -> (FileChange, String?) {
         var created: [URL] = []
-        var replaced: [Browser.TrashedFile] = []
+        var replaced: [FileChange.Replaced] = []
         var failure: String?
         var unchanged = 0
         for photo in request.photos {
@@ -337,7 +381,7 @@ final class PhotoFileActions {
                     )
                     try await EditEngine.shared.convert(photo, to: draft, conversion)
                     do {
-                        replaced.append(try await browser.replace(photo, with: draft))
+                        replaced.append(.init(try await browser.replace(photo, with: draft)))
                     } catch {
                         try? FileManager.default.removeItem(at: draft)
                         throw error
@@ -347,7 +391,7 @@ final class PhotoFileActions {
                 failure = failure ?? "\(photo.lastPathComponent): \(error.localizedDescription)"
             }
         }
-        browser.filesChanged(in: (created + replaced.map(\.original)).map { $0.deletingLastPathComponent() })
+        browser.filesChanged(in: (created + replaced.map(\.displaced.original)).map { $0.deletingLastPathComponent() })
 
         let skipped = unchanged == 0 ? "" : unchanged == 1 ? " 1 photo was already that small." : " \(unchanged) photos were already that small."
         if failure == nil {
@@ -361,7 +405,7 @@ final class PhotoFileActions {
             }
         }
         // One step holds either new files or replaced ones, since a request has one destination.
-        return (replaced.isEmpty ? .created(created) : .replaced(replaced), failure)
+        return (replaced.isEmpty ? .made(created) : .replaced(replaced), failure)
     }
 
     /// Writes the photo into the folder under the stem, or under the stem with a number when that name is taken.

@@ -438,6 +438,7 @@ struct PhotoBatchRenameSheet: View {
     @FocusState private var baseFocused: Bool
 
     var body: some View {
+        let start = min(max(start, 0), 999_999)
         let renamed = PhotoFileActions.numbered(photos, base: base, start: start)
         VStack(alignment: .leading, spacing: 14) {
             Text("Rename \(photos.count) Photos").font(.headline)
@@ -468,7 +469,7 @@ struct PhotoBatchRenameSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!PhotoFileSelection.isValidStem(base.trimmingCharacters(in: .whitespaces) + " 1") || start < 0)
+                .disabled(!PhotoFileSelection.isValidStem(base.trimmingCharacters(in: .whitespaces) + " 1"))
             }
         }
         .padding(20)

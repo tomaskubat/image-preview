@@ -74,7 +74,11 @@ struct BrowserTests {
         expect(browser.canMoveDraggedPhoto(to: second) && !browser.canMoveDraggedPhoto(to: first),
                "a dragged photo can move to another folder and not to its own")
         browser.select(originals[2], modifiers: [.command])
-        expect(!browser.canMoveDraggedPhoto(to: second), "a photo in a multiple selection does not move by a drop")
+        browser.draggedPhoto = originals[1]
+        expect(browser.canMoveDraggedPhoto(to: second) && !browser.canMoveDraggedPhoto(to: first),
+               "a photo dragged out of a selection can take the selection to another folder")
+        browser.draggedPhoto = originals[0]
+        expect(!browser.canMoveDraggedPhoto(to: second), "a photo outside the selection does not move while several are selected")
         browser.draggedPhoto = nil
         browser.select(originals[1])
         browser.select(originals[2], modifiers: [.command])
