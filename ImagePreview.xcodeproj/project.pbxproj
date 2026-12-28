@@ -5,7 +5,12 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		CD0000000000000000000062 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = CD0000000000000000000061 /* Sparkle */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
+		CD0000000000000000000008 /* CodeSigning.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Configuration/CodeSigning.xcconfig; sourceTree = "<group>"; };
 		CD0000000000000000000006 /* Image Preview.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "Image Preview.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -26,10 +31,14 @@
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
+/* Begin PBXFrameworksBuildPhase section */
+		CD0000000000000000000063 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (CD0000000000000000000062 /* Sparkle in Frameworks */); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
 /* Begin PBXGroup section */
 		CD0000000000000000000002 = {
 			isa = PBXGroup;
-			children = (CD0000000000000000000004 /* Sources */, CD0000000000000000000003 /* Products */);
+			children = (CD0000000000000000000004 /* Sources */, CD0000000000000000000008 /* CodeSigning.xcconfig */, CD0000000000000000000003 /* Products */);
 			sourceTree = "<group>";
 		};
 		CD0000000000000000000003 /* Products */ = {
@@ -46,6 +55,7 @@
 			buildConfigurationList = CD0000000000000000000041 /* ImagePreview configurations */;
 			buildPhases = (
 				CD0000000000000000000020 /* Sources */,
+				CD0000000000000000000063 /* Frameworks */,
 				CD0000000000000000000021 /* Resources */,
 				CD0000000000000000000022 /* Copy Sample Photos */,
 			);
@@ -53,7 +63,7 @@
 			dependencies = ();
 			fileSystemSynchronizedGroups = (CD0000000000000000000004 /* Sources */);
 			name = ImagePreview;
-			packageProductDependencies = ();
+			packageProductDependencies = (CD0000000000000000000061 /* Sparkle */);
 			productName = "Image Preview";
 			productReference = CD0000000000000000000006 /* Image Preview.app */;
 			productType = "com.apple.product-type.application";
@@ -69,6 +79,7 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (en, Base);
 			mainGroup = CD0000000000000000000002;
+			packageReferences = (CD0000000000000000000060 /* Sparkle */);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = CD0000000000000000000003 /* Products */;
 			projectDirPath = "";
@@ -103,6 +114,7 @@
 /* Begin XCBuildConfiguration section */
 		CD0000000000000000000050 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = CD0000000000000000000008 /* CodeSigning.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;
@@ -118,9 +130,12 @@
 		};
 		CD0000000000000000000051 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = CD0000000000000000000008 /* CodeSigning.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				SDKROOT = macosx;
@@ -133,11 +148,12 @@
 		CD0000000000000000000052 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CODE_SIGN_IDENTITY = "-";
-				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 0.5.0;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				MARKETING_VERSION = 0.5.0;
 				PRODUCT_BUNDLE_IDENTIFIER = local.image-preview;
 				PRODUCT_NAME = "Image Preview";
 			};
@@ -146,11 +162,12 @@
 		CD0000000000000000000053 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CODE_SIGN_IDENTITY = "-";
-				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 0.5.0;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				MARKETING_VERSION = 0.5.0;
 				PRODUCT_BUNDLE_IDENTIFIER = local.image-preview;
 				PRODUCT_NAME = "Image Preview";
 			};
@@ -172,6 +189,14 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		CD0000000000000000000060 /* Sparkle */ = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/sparkle-project/Sparkle"; requirement = {kind = exactVersion; version = 2.10.1; }; };
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		CD0000000000000000000061 /* Sparkle */ = {isa = XCSwiftPackageProductDependency; package = CD0000000000000000000060 /* Sparkle */; productName = Sparkle; };
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = CD0000000000000000000001 /* Project object */;
 }

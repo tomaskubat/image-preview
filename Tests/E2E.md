@@ -2,9 +2,9 @@
 
 ## Příprava
 
-1. Z kořene repozitáře spusť `make build`. Ověř, že `.build/Image Preview.app` má identifikátor `local.image-preview`.
+1. Z kořene repozitáře spusť `make build`. Ověř, že `.build/local/Build/Products/Release/Image Preview.app` má identifikátor `local.image-preview`.
 2. Připrav kopii ukázkových složek pro systémový dialog otevření. Vytvoř dočasný adresář příkazem `SAMPLE_TEST_ROOT=$(mktemp -d /tmp/image-preview-e2e.XXXXXX)` a spusť `rsync -a --exclude "*.md" Samples/ "$SAMPLE_TEST_ROOT/Samples/"`. Pro P1-07 přidej prázdnou složku a do jiné složky prázdný soubor `DSC_broken.jpg`.
-3. Otevři `.build/Image Preview.app` a pracuj s jejím skutečným oknem. Pro kontrolu obrazu a jmen používej vestavěné ukázky nebo dočasnou kopii. Před a po testu zkontroluj shodu kontrolních součtů použitých souborů.
+3. Otevři `.build/local/Build/Products/Release/Image Preview.app` a pracuj s jejím skutečným oknem. Pro kontrolu obrazu a jmen používej vestavěné ukázky nebo dočasnou kopii. Před a po testu zkontroluj shodu kontrolních součtů použitých souborů.
 
 ## Scénáře P1
 
@@ -23,7 +23,7 @@ Zapiš datum, testovanou revizi, verzi macOS, velikost okna a u každého scén�
 
 ## Regrese
 
-Pro lokální kontrolu spusť `make test`, `make build` a `open -n ".build/Image Preview.app" --args -ImagePreviewTestMode YES`. Zkontroluj, zda je aktivní správné testovací okno. Tento režim neobnovuje osobní složku a hodnocení drží v paměti. Přežití restartu se ověřuje samostatným testem s dočasnou SQLite databází. Testovací režim nijak nebrání skutečným operacím na disku. **Všechny operace se soubory prováděj pouze v izolované dočasné složce.**
+Pro lokální kontrolu spusť `make test`, `make build` a `open -n ".build/local/Build/Products/Release/Image Preview.app" --args -ImagePreviewTestMode YES`. Zkontroluj, zda je aktivní správné testovací okno. Tento režim neobnovuje osobní složku a hodnocení drží v paměti. Přežití restartu se ověřuje samostatným testem s dočasnou SQLite databází. Testovací režim nijak nebrání skutečným operacím na disku. **Všechny operace se soubory prováděj pouze v izolované dočasné složce.**
 
 | Oblast | Scénář | Kontrola |
 |---|---|---|

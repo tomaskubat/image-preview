@@ -1,10 +1,27 @@
 # Image Preview
 
-A local macOS photo browser built with SwiftUI, AppKit, ImageIO and Core Image. It works with folders on disk. No import, account or network service is required.
+A local macOS photo browser built with SwiftUI, AppKit, ImageIO and Core Image. It works with folders on disk. No import or account is required. The only network use is the update check of a released build.
 
-## Build and launch
+## Installation
 
-Development target: macOS 26, tested on Apple Silicon with Xcode 27.2. Run `make run` from the repository root or open `ImagePreview.xcodeproj`. The Makefile sets DEVELOPER_DIR for this process only. `make build` creates an optimized, locally ad hoc signed [Image Preview.app](<.build/Image Preview.app>). The app has no update service or distribution signature.
+Image Preview requires a Mac with Apple silicon running macOS 26 or later.
+
+1. Open the [latest GitHub release](https://github.com/tomaskubat/image-preview/releases/latest) and download `ImagePreview-…-arm64.zip` from **Assets**.
+2. Unzip the file, drag `Image Preview.app` into **Applications**, and open it.
+
+If macOS says it cannot verify the developer on first launch, go to **System Settings → Privacy & Security** and click **Open Anyway**. [Apple’s guide](https://support.apple.com/en-us/102445)
+
+## Updates
+
+Image Preview checks the GitHub releases for a newer version and asks before installing it. To check manually, choose **Image Preview → Check for Updates…**. Only released builds look for updates. A local build has no update key and stays offline.
+
+New versions keep the same signing certificate and application identifier, so macOS treats them as the same app and keeps the folder access it already granted. Installing an update does not require the signing private key. It stays on the build Mac.
+
+## Local builds
+
+Run `make build` to build and verify the app, or `make run` to build, verify and open it. The optimized app is written to `.build/local/Build/Products/Release/Image Preview.app`. You can also open `ImagePreview.xcodeproj` in Xcode 27.2 or later.
+
+Xcode and command-line builds use [CodeSigning.xcconfig](Configuration/CodeSigning.xcconfig) to sign with the same certificate as releases. Building requires the matching certificate and private key in Keychain.
 
 The build copies the 34 sample JPEGs in [Samples](Samples/README.md) into the app. The shipped Samples folders provide a safe way to try the browser.
 
@@ -14,6 +31,14 @@ Run these commands to regenerate the app icon after editing the Swift drawing.
 xcrun --sdk macosx swift Scripts/draw-app-icon.swift .build/ImagePreview.iconset
 iconutil -c icns .build/ImagePreview.iconset -o Sources/AppIcon.icns
 ```
+
+## Building a release
+
+Run `make release` on the signing Mac. It tests, builds and signs the app, pushes `main` with a new `vX.Y.Z` tag, and publishes the GitHub release with the archive and the signed update feed. The first release takes the version of the Xcode project. Later ones add a patch to the highest tag, or use `make release VERSION=X.Y.Z`. `make release-check VERSION=X.Y.Z` does everything except publishing, and `make release-verify VERSION=X.Y.Z` checks the public downloads.
+
+Release builds must match the [Image Preview code signing certificate](Configuration/image-preview-signing.pem). Sparkle uses a separate key to verify updates. Its public half is in [sparkle-public-key.txt](Configuration/sparkle-public-key.txt) and its private half is in the Keychain of the signing Mac under the account `local.image-preview`. Installing the app on another Mac does not require either private key.
+
+A tag pushed without `make release` is built by the [release workflow](.github/workflows/release.yml) on GitHub. It requires the `SPARKLE_PRIVATE_KEY`, `IMAGEPREVIEW_SIGNING_P12` (base64-encoded, encrypted PKCS#12) and `IMAGEPREVIEW_SIGNING_PASSWORD` secrets. Without them, use the local release target.
 
 ## Browse
 
@@ -49,3 +74,7 @@ Choose **Edit Photo** (⌘E) from the grid or viewer. Adjust exposure, contrast 
 - `make test` runs native Swift suites on disposable fixtures.
 - `make benchmark` generates temporary JPEGs and benchmarks folder listing and thumbnail delivery. It needs Python 3.9+ and roughly 4 GiB of free space.
 - [Native UI scenarios](Tests/E2E.md), [design specification](docs/specifikace.md) and [performance measurements](docs/vykon.md), all in Czech
+
+## License
+
+Image Preview is released under the [MIT License](LICENSE). Released builds include [Sparkle](https://sparkle-project.org) under its own license. The sample photos come from Unsplash, see [Samples](Samples/README.md).

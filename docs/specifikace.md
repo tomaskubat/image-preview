@@ -31,7 +31,7 @@ Vlastní rozhraní aplikace je anglicky, včetně menu, nápovědy, přístupnos
 
 ## Technický návrh k ověření
 
-- Cílová platforma je macOS 26+ a Apple Silicon. Sandbox a způsob distribuce zůstávají otevřené.
+- Cílová platforma je macOS 26+ a Apple Silicon. Aplikace se distribuuje přes vydání na GitHubu, je podepsaná vlastním certifikátem a aktualizuje se přes Sparkle. Sandbox zůstává otevřený.
 - SwiftUI pro scénu, menu, příkazy a nastavení. Pro dělení okna prověřit vnořené [NSSplitViewController](https://developer.apple.com/documentation/appkit/nssplitviewcontroller), pro strom NSOutlineView a pro mřížku [NSCollectionView](https://developer.apple.com/documentation/appkit/nscollectionview). Začít s malým měřitelným průchodem. Jeden vlastník výběru na okno, žádná soupeřící kopie stavu v AppKit.
 - Stav okna nese aktuální složku, generaci načítání, seřazené identifikátory, výběr, aktivní položku, kotvu rozsahu a historii. Detail dostane neměnnou sekvenci ID a pozici. Změna složky ruší staré požadavky. Dokončený výsledek lze použít jen pro odpovídající generaci a soubor.
 - Výpis a dekódování mimo hlavní vlákno. Miniatury přes [ImageIO](https://developer.apple.com/documentation/imageio/cgimagesourcecreatethumbnailatindex(_:_:_:)) s orientací a cílovým počtem pixelů. Viditelné buňky mají přednost, počet souběžných úloh i paměť jsou omezené. Klíč cache zahrnuje identitu, verzi souboru a velikost náhledu. Diskovou cache doplnit podle měření. Přístup k editoru nesmí podmiňovat zobrazení mřížky.

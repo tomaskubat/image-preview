@@ -7,6 +7,7 @@ import SwiftUI
 struct ImagePreviewApp: App {
     @NSApplicationDelegateAdaptor(PhotoOpenDelegate.self) private var photoOpen
     @Environment(\.openWindow) private var openWindow
+    @StateObject private var updates = ApplicationUpdates()
 
     var body: some Scene {
         let _ = photoOpen.setInitialWindowAction(openWindow)
@@ -19,7 +20,10 @@ struct ImagePreviewApp: App {
         .defaultLaunchBehavior(.presented)
         .defaultSize(width: 1120, height: 740)
         .windowToolbarStyle(.unified)
-        .commands { PhotoCommands() }
+        .commands {
+            PhotoCommands()
+            UpdateCommands(updates: updates)
+        }
     }
 }
 
