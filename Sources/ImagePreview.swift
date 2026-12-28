@@ -132,8 +132,8 @@ struct BrowserWindow: View {
     private static let defaultSidebar: Double = 224
     private static let defaultPreview: Double = 248
     private static let dividerThickness: CGFloat = 9
-    private static let gridPadding: CGFloat = 18
-    private static let gridSpacing: CGFloat = 12
+    fileprivate static let gridPadding: CGFloat = 18
+    fileprivate static let gridSpacing: CGFloat = 12
 
     var photoOpen: PhotoOpenDelegate? = nil
     @AppStorage("sidebarWidth") private var sidebarWidth = Self.defaultSidebar
@@ -143,17 +143,19 @@ struct BrowserWindow: View {
     @State private var browser = Browser()
     @State private var openTarget = PhotoOpenTarget()
     @State private var thumbnailWidth = 162.0
-    @State private var gridPosition = ScrollPosition()
     @State private var photoSheet: PhotoSheet?
     @State private var photoNotice: PhotoNotice?
     @State private var pendingExport: URL?
     @State private var confirmingLocation: (prompt: PhotoFilePrompt, name: String)?
     @State private var locationBusy = false
     @State private var loadingSlowly = false
-    @State private var settledStatus = ""
-    @State private var prefetched = PrefetchedRows()
+    @State private var actions = WindowActions()
+    @State private var settledStatus = SettledStatus()
 
+    // This body reads no selection, rating or scroll request. The views that show them observe the browser themselves,
+    // so moving through photos redraws those views and leaves the tree, the toolbar and the grid layout alone.
     var body: some View {
+        let _ = connectActions()
         GeometryReader { geometry in
             let sidebarLimit = max(174, min(440, geometry.size.width - 360))
             let sidebar = clamped(sidebarWidth, from: 174, through: sidebarLimit)
@@ -172,7 +174,8 @@ struct BrowserWindow: View {
                 if let session = browser.session {
                     PhotoViewer(
                         session: session, revision: browser.photoRevision, move: browser.moveViewer, close: browser.closeViewer,
-                        organizationControls: viewerOrganizationControls(session.current)
+                        organizationControls: viewerOrganizationControls(session.current),
+                        remembered: { PhotoImages.shared.cachedFrame($0, maxPixels: $1) }
                     ) { url, request in
                         switch request {
                         case .display(let maxPixels):
@@ -192,7 +195,10 @@ struct BrowserWindow: View {
                                 previewHeight = clamped($0, from: 168, through: previewLimit)
                             }
                             .frame(height: Self.dividerThickness)
-                            sidebarPreview.frame(height: preview)
+                            SidebarPreview(
+                                browser: browser, loadingSlowly: loadingSlowly, canPresent: canPresentPhotoSheet, actions: actions
+                            )
+                            .frame(height: preview)
                         }
                         .frame(width: sidebar)
                         .background(.regularMaterial)
@@ -208,7 +214,10 @@ struct BrowserWindow: View {
                                 thumbnailPixels: thumbnailPixels
                             )
                             pathBar
-                            statusBar
+                            GridStatusBar(
+                                browser: browser, loadingSlowly: loadingSlowly, settled: settledStatus,
+                                thumbnailWidth: $thumbnailWidth
+                            )
                         }
                     }
                     .focusable()
@@ -223,11 +232,11 @@ struct BrowserWindow: View {
         }
         .background {
             if let photoOpen { PhotoOpenWindowBridge(delegate: photoOpen, target: openTarget) }
+            EditCommandScope(browser: browser, canPresent: canPresentPhotoSheet, actions: actions)
         }
         .navigationTitle(browser.viewedPhoto?.lastPathComponent ?? browser.folder.map(browser.folderName) ?? "Image Preview")
         .onChange(of: openTarget.photos, initial: true) { _, _ in openRequestedPhotos() }
         .onChange(of: canPresentPhotoSheet) { _, _ in openRequestedPhotos() }
-        .focusedSceneValue(\.editPhoto, EditPhotoCommand(enabled: canEditPhoto(currentPhoto)) { editPhoto(currentPhoto) })
         .sheet(item: $photoSheet, onDismiss: photoSheetDismissed) { sheet in
             switch sheet {
             case let .info(photo):
@@ -271,9 +280,6 @@ struct BrowserWindow: View {
             try? await Task.sleep(for: .milliseconds(150))
             if !Task.isCancelled { loadingSlowly = true }
         }
-        .onChange(of: status, initial: true) { _, status in
-            if !browser.loading { settledStatus = status }
-        }
         .onDisappear { browser.saveState() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             browser.saveState()
@@ -313,8 +319,8 @@ struct BrowserWindow: View {
                         .keyboardShortcut("o", modifiers: .command)
                     toolbarButton("Refresh", "arrow.clockwise", enabled: browser.folder != nil) { browser.refresh() }
                         .keyboardShortcut("r", modifiers: .command)
-                    toolbarButton("View Photo", "arrow.up.left.and.arrow.down.right", enabled: browser.active != nil) { browser.show() }
-                    editButton(browser.active)
+                    ViewPhotoButton(browser: browser)
+                    EditPhotoButton(browser: browser, photo: nil, canPresent: canPresentPhotoSheet, actions: actions)
                 }
             }
         }
@@ -325,32 +331,6 @@ struct BrowserWindow: View {
             .disabled(!enabled)
             .help(name)
             .accessibilityLabel(name)
-    }
-
-    private var sidebarPreview: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                Text("Preview").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
-                if let url = browser.active { photoActionButtons(url) }
-            }
-            if let url = browser.active {
-                PhotoView(url: url, maxPixels: 960, showsErrorMessage: true, revision: browser.photoRevision)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(.rect(cornerRadius: 4))
-                Text(url.lastPathComponent).lineLimit(1).font(.callout.weight(.medium))
-                ratingControl(url)
-            } else if browser.loading, !loadingSlowly {
-                Color.clear
-            } else {
-                Text("No Photo Selected")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .accessibilityElement(children: .contain)
     }
 
     private func photoGrid(columnCount: Int, cellHeight: CGFloat, visibleRows: Int, thumbnailPixels: Int) -> some View {
@@ -386,113 +366,14 @@ struct BrowserWindow: View {
             } else if browser.photos.isEmpty {
                 ContentUnavailableView("No Photos", systemImage: "photo.on.rectangle", description: Text(browser.folder == nil ? "Choose a folder in the sidebar." : "This folder contains no photos."))
             } else {
-                ScrollView {
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: Self.gridSpacing), count: columnCount),
-                        spacing: Self.gridSpacing
-                    ) {
-                        ForEach(browser.photos, id: \.self) { photo in
-                            thumbnail(photo, cellHeight: cellHeight, pixels: thumbnailPixels)
-                        }
-                    }
-                    .scrollTargetLayout()
-                    .padding(Self.gridPadding)
-                }
-                .scrollPosition($gridPosition)
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    max(0, geometry.contentOffset.y + geometry.contentInsets.top)
-                } action: { _, offset in
-                    let rowHeight = cellHeight + Self.gridSpacing
-                    let row = max(0, Int((offset - Self.gridPadding + Self.gridSpacing) / rowHeight))
-                    let position = row * columnCount
-                    if browser.photos.indices.contains(position) {
-                        browser.recordScroll(first: browser.photos[position], offset: offset - CGFloat(row) * rowHeight)
-                    }
-                    prefetchThumbnails(around: row, visibleRows: visibleRows, columnCount: columnCount, pixels: thumbnailPixels)
-                }
-                // Applied in the same update as the new photos, so the grid never draws at the previous folder's offset.
-                .onChange(of: browser.gridRestoreID, initial: true) {
-                    guard let target = browser.gridRestore, let position = browser.position(of: target.first) else {
-                        prefetchThumbnails(around: 0, visibleRows: visibleRows, columnCount: columnCount, pixels: thumbnailPixels)
-                        return
-                    }
-                    let row = position / columnCount
-                    prefetchThumbnails(around: row, visibleRows: visibleRows, columnCount: columnCount, pixels: thumbnailPixels)
-                    let offset = CGFloat(row) * (cellHeight + Self.gridSpacing) + target.offset
-                    if browser.gridRevealOnly {
-                        if row == 0 { gridPosition.scrollTo(edge: .top) }
-                        else { gridPosition.scrollTo(id: target.first) }
-                    } else if offset <= 0 {
-                        gridPosition.scrollTo(edge: .top)
-                    } else {
-                        gridPosition.scrollTo(y: offset)
-                    }
-                }
-                .accessibilityLabel("Photos")
+                PhotoGrid(
+                    browser: browser, columnCount: columnCount, cellHeight: cellHeight, visibleRows: visibleRows,
+                    pixels: thumbnailPixels, actions: actions
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
-    }
-
-    /// Asks for the rows one screen above and two screens below the first visible row.
-    private func prefetchThumbnails(around row: Int, visibleRows: Int, columnCount: Int, pixels: Int) {
-        let photos = browser.photos
-        let first = min(photos.count, max(0, row - visibleRows) * columnCount)
-        let start = min(photos.count, row * columnCount)
-        let last = min(photos.count, (row + 2 * visibleRows) * columnCount)
-        let rows = PrefetchedRows.Window(
-            first: first, last: last, pixels: pixels, revision: browser.photoRevision, restore: browser.gridRestoreID
-        )
-        guard rows != prefetched.window else { return }
-        prefetched.window = rows
-        PhotoImages.shared.prefetchThumbnails(Array(photos[start..<last]) + photos[first..<start].reversed(), maxPixels: pixels)
-    }
-
-    private func thumbnail(_ url: URL, cellHeight: CGFloat, pixels: Int) -> some View {
-        let selected = browser.selected.contains(url)
-        let active = browser.active == url
-        let rating = browser.rating(of: url)
-
-        return VStack(spacing: 6) {
-            PhotoView(url: url, maxPixels: pixels, thumbnail: true, revision: browser.photoRevision)
-                .frame(maxWidth: .infinity)
-                .frame(height: cellHeight - 37)
-                .background(.quaternary.opacity(0.35))
-                .clipShape(.rect(cornerRadius: 4))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 4)
-                        .strokeBorder(active ? Color.accentColor : .clear, lineWidth: 2)
-                }
-                .overlay(alignment: .topTrailing) {
-                    PhotoRatingBadge(rating: rating).padding(5)
-                }
-            Text(url.lastPathComponent)
-                .font(.caption)
-                .lineLimit(1)
-                .frame(height: 17)
-                .foregroundStyle(active ? Color.white : .primary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(active ? Color.accentColor : .clear, in: .rect(cornerRadius: 4))
-        }
-        .padding(5)
-        .frame(maxWidth: .infinity)
-        .background(selected ? Color.accentColor.opacity(0.16) : .clear, in: .rect(cornerRadius: 7))
-        .overlay {
-            ThumbnailClickArea(mouseDown: { event in
-                browser.clickPhoto(url, count: event.clickCount, modifiers: event.modifierFlags)
-                if browser.session == nil { keyboardFocus = true }
-            }, contextMenu: { photoContextMenu(url) })
-            .accessibilityHidden(true)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(url.lastPathComponent)
-        .accessibilityValue(rating.title)
-        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
-        .accessibilityAction { browser.select(url); keyboardFocus = true }
-        .accessibilityAction(named: Text("View Photo")) { browser.show(url) }
-        .accessibilityAction(named: Text("Edit Photo")) { editPhoto(url) }
     }
 
     private var pathBar: some View {
@@ -530,83 +411,30 @@ struct BrowserWindow: View {
         return browser.path(to: folder)
     }
 
-    private var statusBar: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 10) {
-                Spacer()
-                Text(browser.loading && !loadingSlowly ? settledStatus : status)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity)
-                Image(systemName: "photo").accessibilityHidden(true)
-                Slider(value: $thumbnailWidth, in: 105...265)
-                    .frame(width: 88)
-                    .accessibilityLabel("Thumbnail Size")
-            }
-            .foregroundStyle(.secondary)
-            .font(.caption)
-            .padding(.horizontal, 10)
-            .frame(height: 29)
-        }
-        .background(.bar)
-    }
-
-    private var status: String {
-        if browser.loading { return "Loading…" }
-        let count = browser.photos.count
-        let total = browser.folderPhotoCount
-        let selected = browser.selected.count
-        let quantity = browser.ratingFilter == .all ? "\(count)" : "\(count) of \(total)"
-        return "\(quantity) \(total == 1 ? "photo" : "photos")" + (selected > 0 ? "  ·  \(selected) selected" : "")
+    private func connectActions() {
+        actions.focusGrid = { keyboardFocus = true }
+        actions.edit = { editPhoto($0) }
+        actions.showInfo = { showPhotoInfo($0) }
+        actions.setRating = { setRating($0, for: $1) }
+        actions.changeLocation = { requestLocationChange(for: $0, isMove: $1) }
+        actions.contextMenu = { photoContextMenu($0) }
     }
 
     private func viewerOrganizationControls(_ photo: URL) -> some View {
         HStack(spacing: 10) {
-            ratingControl(photo)
-            editButton(photo)
+            PhotoRatingControl(browser: browser, photo: photo, actions: actions)
+            EditPhotoButton(browser: browser, photo: photo, canPresent: canPresentPhotoSheet, actions: actions)
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
                 .controlSize(.small)
-            photoActionButtons(photo)
+            PhotoActionButtons(browser: browser, photo: photo, canPresent: canPresentPhotoSheet, actions: actions)
         }
-        .fixedSize()
-    }
-
-    private func ratingControl(_ photo: URL) -> some View {
-        PhotoStarRating(rating: browser.rating(of: photo)) { setRating($0, for: photo) }
-    }
-
-    private func photoActionButtons(_ photo: URL) -> some View {
-        HStack(spacing: 6) {
-            Button { showPhotoInfo(photo) } label: {
-                Label("Photo Info", systemImage: "info.circle")
-            }
-            .disabled(!canPresentPhotoSheet)
-            .help("Photo Info")
-            .accessibilityLabel("Photo Info")
-
-            Menu {
-                Button("Rename…") { requestLocationChange(for: photo, isMove: false) }
-                    .disabled(!canChangeLocation(of: photo))
-                Button("Move To…") { requestLocationChange(for: photo, isMove: true) }
-                    .disabled(!canChangeLocation(of: photo))
-            } label: {
-                Label("Photo Actions", systemImage: "ellipsis.circle")
-            }
-            .help("Photo Actions")
-            .accessibilityLabel("Photo Actions")
-        }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .controlSize(.small)
         .fixedSize()
     }
 
     private func canChangeLocation(of photo: URL) -> Bool {
         canPresentPhotoSheet && browser.canChangeLocation(of: photo)
     }
-
-    private var currentPhoto: URL? { browser.viewedPhoto ?? browser.active }
 
     private var canPresentPhotoSheet: Bool {
         photoSheet == nil && photoNotice == nil && pendingExport == nil && confirmingLocation == nil && !locationBusy
@@ -620,13 +448,7 @@ struct BrowserWindow: View {
     }
 
     private func canEditPhoto(_ photo: URL?) -> Bool {
-        guard canPresentPhotoSheet, let photo else { return false }
-        return browser.viewedPhoto.map { $0 == photo } ?? (browser.position(of: photo) != nil)
-    }
-
-    private func editButton(_ photo: URL?) -> some View {
-        toolbarButton("Edit Photo", "pencil", enabled: canEditPhoto(photo)) { editPhoto(photo) }
-            .accessibilityIdentifier("browser.editPhoto")
+        canPresentPhotoSheet && browser.canEdit(photo)
     }
 
     private func editPhoto(_ photo: URL?) {
@@ -764,9 +586,22 @@ struct BrowserWindow: View {
     }
 }
 
+/// What the window's child views ask the window to do. The reference stays the same across window updates,
+/// so handing it to a child never makes that child redraw.
+@MainActor
+private final class WindowActions {
+    var focusGrid: () -> Void = {}
+    var edit: (URL?) -> Void = { _ in }
+    var showInfo: (URL) -> Void = { _ in }
+    var setRating: (PhotoRating, URL) -> Void = { _, _ in }
+    var changeLocation: (_ photo: URL, _ isMove: Bool) -> Void = { _, _ in }
+    var contextMenu: (URL) -> NSMenu = { _ in NSMenu() }
+}
+
 /// The thumbnail rows last requested ahead of scrolling. A reference, so updating it does not redraw the window.
+@MainActor
 private final class PrefetchedRows {
-    struct Window: Equatable {
+    private struct Window: Equatable {
         let first: Int
         let last: Int
         let pixels: Int
@@ -774,7 +609,328 @@ private final class PrefetchedRows {
         let restore: Int
     }
 
-    var window: Window?
+    private var window: Window?
+
+    /// Asks for the rows one screen above and two screens below the first visible row.
+    func request(around row: Int, visibleRows: Int, columnCount: Int, pixels: Int, in browser: Browser) {
+        let photos = browser.photos
+        let first = min(photos.count, max(0, row - visibleRows) * columnCount)
+        let start = min(photos.count, row * columnCount)
+        let last = min(photos.count, (row + 2 * visibleRows) * columnCount)
+        let rows = Window(first: first, last: last, pixels: pixels, revision: browser.photoRevision, restore: browser.gridRestoreID)
+        guard rows != window else { return }
+        window = rows
+        PhotoImages.shared.prefetchThumbnails(Array(photos[start..<last]) + photos[first..<start].reversed(), maxPixels: pixels)
+    }
+}
+
+/// The scrolling grid. It owns the scroll position, so scrolling and keyboard navigation redraw this view
+/// and the cells on screen, and nothing else in the window.
+private struct PhotoGrid: View {
+    let browser: Browser
+    let columnCount: Int
+    let cellHeight: CGFloat
+    let visibleRows: Int
+    let pixels: Int
+    let actions: WindowActions
+
+    @State private var position = ScrollPosition()
+    @State private var prefetched = PrefetchedRows()
+
+    var body: some View {
+        ScrollView {
+            PhotoGridCells(browser: browser, columnCount: columnCount, cellHeight: cellHeight, pixels: pixels, actions: actions)
+                .equatable()
+        }
+        .scrollPosition($position)
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+        } action: { _, offset in
+            let rowHeight = cellHeight + BrowserWindow.gridSpacing
+            let row = max(0, Int((offset - BrowserWindow.gridPadding + BrowserWindow.gridSpacing) / rowHeight))
+            let first = row * columnCount
+            if browser.photos.indices.contains(first) {
+                browser.recordScroll(first: browser.photos[first], offset: offset - CGFloat(row) * rowHeight)
+            }
+            prefetched.request(around: row, visibleRows: visibleRows, columnCount: columnCount, pixels: pixels, in: browser)
+        }
+        // Applied in the same update as the new photos, so the grid never draws at the previous folder's offset.
+        .onChange(of: browser.gridRestoreID, initial: true) {
+            guard let target = browser.gridRestore, let index = browser.position(of: target.first) else {
+                prefetched.request(around: 0, visibleRows: visibleRows, columnCount: columnCount, pixels: pixels, in: browser)
+                return
+            }
+            let row = index / columnCount
+            prefetched.request(around: row, visibleRows: visibleRows, columnCount: columnCount, pixels: pixels, in: browser)
+            let offset = CGFloat(row) * (cellHeight + BrowserWindow.gridSpacing) + target.offset
+            if browser.gridRevealOnly {
+                if row == 0 { position.scrollTo(edge: .top) }
+                else { position.scrollTo(id: target.first) }
+            } else if offset <= 0 {
+                position.scrollTo(edge: .top)
+            } else {
+                position.scrollTo(y: offset)
+            }
+        }
+        .accessibilityLabel("Photos")
+    }
+}
+
+/// The cells of the grid. Equatable, so a change of the scroll position above does not rebuild the list of photos.
+private struct PhotoGridCells: View, Equatable {
+    let browser: Browser
+    let columnCount: Int
+    let cellHeight: CGFloat
+    let pixels: Int
+    let actions: WindowActions
+
+    nonisolated static func == (old: PhotoGridCells, new: PhotoGridCells) -> Bool {
+        old.browser === new.browser && old.columnCount == new.columnCount && old.cellHeight == new.cellHeight
+            && old.pixels == new.pixels && old.actions === new.actions
+    }
+
+    var body: some View {
+        LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible(), spacing: BrowserWindow.gridSpacing), count: columnCount),
+            spacing: BrowserWindow.gridSpacing
+        ) {
+            ForEach(browser.photos, id: \.self) { photo in
+                PhotoThumbnail(browser: browser, url: photo, cellHeight: cellHeight, pixels: pixels, actions: actions)
+                    .equatable()
+            }
+        }
+        .scrollTargetLayout()
+        .padding(BrowserWindow.gridPadding)
+    }
+}
+
+private struct PhotoThumbnail: View, Equatable {
+    let browser: Browser
+    let url: URL
+    let cellHeight: CGFloat
+    let pixels: Int
+    let actions: WindowActions
+
+    nonisolated static func == (old: PhotoThumbnail, new: PhotoThumbnail) -> Bool {
+        old.browser === new.browser && old.url == new.url && old.cellHeight == new.cellHeight && old.pixels == new.pixels
+            && old.actions === new.actions
+    }
+
+    var body: some View {
+        let selected = browser.selected.contains(url)
+        let active = browser.active == url
+        let rating = browser.rating(of: url)
+
+        VStack(spacing: 6) {
+            PhotoView(url: url, maxPixels: pixels, thumbnail: true, revision: browser.photoRevision)
+                .frame(maxWidth: .infinity)
+                .frame(height: cellHeight - 37)
+                .background(.quaternary.opacity(0.35))
+                .clipShape(.rect(cornerRadius: 4))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(active ? Color.accentColor : .clear, lineWidth: 2)
+                }
+                .overlay(alignment: .topTrailing) {
+                    PhotoRatingBadge(rating: rating).padding(5)
+                }
+            Text(url.lastPathComponent)
+                .font(.caption)
+                .lineLimit(1)
+                .frame(height: 17)
+                .foregroundStyle(active ? Color.white : .primary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(active ? Color.accentColor : .clear, in: .rect(cornerRadius: 4))
+        }
+        .padding(5)
+        .frame(maxWidth: .infinity)
+        .background(selected ? Color.accentColor.opacity(0.16) : .clear, in: .rect(cornerRadius: 7))
+        .overlay {
+            ThumbnailClickArea(mouseDown: { event in
+                browser.clickPhoto(url, count: event.clickCount, modifiers: event.modifierFlags)
+                if browser.session == nil { actions.focusGrid() }
+            }, contextMenu: { actions.contextMenu(url) })
+            .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(url.lastPathComponent)
+        .accessibilityValue(rating.title)
+        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+        .accessibilityAction { browser.select(url); actions.focusGrid() }
+        .accessibilityAction(named: Text("View Photo")) { browser.show(url) }
+        .accessibilityAction(named: Text("Edit Photo")) { actions.edit(url) }
+    }
+}
+
+private struct SidebarPreview: View {
+    let browser: Browser
+    let loadingSlowly: Bool
+    let canPresent: Bool
+    let actions: WindowActions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Text("Preview").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                if let url = browser.active {
+                    PhotoActionButtons(browser: browser, photo: url, canPresent: canPresent, actions: actions)
+                }
+            }
+            if let url = browser.active {
+                PhotoView(url: url, maxPixels: 960, showsErrorMessage: true, revision: browser.photoRevision)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(.rect(cornerRadius: 4))
+                Text(url.lastPathComponent).lineLimit(1).font(.callout.weight(.medium))
+                PhotoRatingControl(browser: browser, photo: url, actions: actions)
+            } else if browser.loading, !loadingSlowly {
+                Color.clear
+            } else {
+                Text("No Photo Selected")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private struct PhotoRatingControl: View {
+    let browser: Browser
+    let photo: URL
+    let actions: WindowActions
+
+    var body: some View {
+        PhotoStarRating(rating: browser.rating(of: photo)) { actions.setRating($0, photo) }
+    }
+}
+
+private struct PhotoActionButtons: View {
+    let browser: Browser
+    let photo: URL
+    let canPresent: Bool
+    let actions: WindowActions
+
+    var body: some View {
+        let canChangeLocation = canPresent && browser.canChangeLocation(of: photo)
+        HStack(spacing: 6) {
+            Button { actions.showInfo(photo) } label: {
+                Label("Photo Info", systemImage: "info.circle")
+            }
+            .disabled(!canPresent)
+            .help("Photo Info")
+            .accessibilityLabel("Photo Info")
+
+            Menu {
+                Button("Rename…") { actions.changeLocation(photo, false) }
+                    .disabled(!canChangeLocation)
+                Button("Move To…") { actions.changeLocation(photo, true) }
+                    .disabled(!canChangeLocation)
+            } label: {
+                Label("Photo Actions", systemImage: "ellipsis.circle")
+            }
+            .help("Photo Actions")
+            .accessibilityLabel("Photo Actions")
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .fixedSize()
+    }
+}
+
+private struct ViewPhotoButton: View {
+    let browser: Browser
+
+    var body: some View {
+        Button { browser.show() } label: { Label("View Photo", systemImage: "arrow.up.left.and.arrow.down.right") }
+            .disabled(browser.active == nil)
+            .help("View Photo")
+            .accessibilityLabel("View Photo")
+    }
+}
+
+private struct EditPhotoButton: View {
+    let browser: Browser
+    /// The photo to edit, or nil for the photo that is active in the grid.
+    let photo: URL?
+    let canPresent: Bool
+    let actions: WindowActions
+
+    var body: some View {
+        let target = photo ?? browser.active
+        Button { actions.edit(target) } label: { Label("Edit Photo", systemImage: "pencil") }
+            .disabled(!(canPresent && browser.canEdit(target)))
+            .help("Edit Photo")
+            .accessibilityLabel("Edit Photo")
+            .accessibilityIdentifier("browser.editPhoto")
+    }
+}
+
+/// Publishes the Edit Photo menu command for the photo that is viewed or active.
+private struct EditCommandScope: View {
+    let browser: Browser
+    let canPresent: Bool
+    let actions: WindowActions
+
+    var body: some View {
+        let photo = browser.viewedPhoto ?? browser.active
+        Color.clear
+            .focusedSceneValue(\.editPhoto, EditPhotoCommand(enabled: canPresent && browser.canEdit(photo)) {
+                // Read when the command runs, so a selection made just before the shortcut is the one edited.
+                actions.edit(browser.viewedPhoto ?? browser.active)
+            })
+    }
+}
+
+/// The status text of the last folder that finished loading. The window keeps it, so it outlives the status bar
+/// while the viewer is open, and it is shown during a short load.
+@MainActor
+private final class SettledStatus {
+    var text = ""
+}
+
+private struct GridStatusBar: View {
+    let browser: Browser
+    let loadingSlowly: Bool
+    let settled: SettledStatus
+    @Binding var thumbnailWidth: Double
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
+                Spacer()
+                Text(browser.loading && !loadingSlowly ? settled.text : status)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                Image(systemName: "photo").accessibilityHidden(true)
+                Slider(value: $thumbnailWidth, in: 105...265)
+                    .frame(width: 88)
+                    .accessibilityLabel("Thumbnail Size")
+            }
+            .foregroundStyle(.secondary)
+            .font(.caption)
+            .padding(.horizontal, 10)
+            .frame(height: 29)
+        }
+        .background(.bar)
+        .onChange(of: status, initial: true) { _, status in
+            if !browser.loading { settled.text = status }
+        }
+    }
+
+    private var status: String {
+        if browser.loading { return "Loading…" }
+        let count = browser.photos.count
+        let total = browser.folderPhotoCount
+        let selected = browser.selected.count
+        let quantity = browser.ratingFilter == .all ? "\(count)" : "\(count) of \(total)"
+        return "\(quantity) \(total == 1 ? "photo" : "photos")" + (selected > 0 ? "  ·  \(selected) selected" : "")
+    }
 }
 
 private struct EditPhotoCommand {

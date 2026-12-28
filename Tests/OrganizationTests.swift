@@ -110,6 +110,36 @@ struct OrganizationTests {
         try await browser.setRating(.five, for: photos[2])
         try await waitFor { secondWindow.rating(of: photos[0]) == .five && secondWindow.rating(of: photos[2]) == .five }
 
+        let thirdWindow = Browser(defaults: defaults, samples: nil, organization: library)
+        thirdWindow.open(source)
+        expect(thirdWindow.loading, "a folder this window has not listed yet loads in the background")
+        // Called just before `loading` changes, which is the moment the photos are shown.
+        let shown = RatingsWhenShown()
+        withObservationTracking { _ = thirdWindow.loading } onChange: {
+            MainActor.assumeIsolated { shown.hadRatings = thirdWindow.hasRatingSnapshot }
+        }
+        try await waitFor { !thirdWindow.loading }
+        expect(shown.hadRatings == true && thirdWindow.rating(of: photos[0]) == .five && thirdWindow.rating(of: photos[1]) == .unrated,
+               "ratings arrive together with the photos of a newly opened folder")
+        thirdWindow.open(target)
+        try await waitFor { !thirdWindow.loading }
+        thirdWindow.open(source)
+        expect(!thirdWindow.loading && thirdWindow.rating(of: photos[0]) == .five,
+               "a return to a folder shows its remembered ratings at once")
+        try await browser.setRating(.four, for: photos[1])
+        try await waitFor { thirdWindow.rating(of: photos[1]) == .four }
+        thirdWindow.open(target)
+        try await waitFor { !thirdWindow.loading }
+        // Rated from another folder, as the viewer of a photo opened from Finder does.
+        try await thirdWindow.setRating(.two, for: photos[1])
+        thirdWindow.open(source)
+        expect(!thirdWindow.loading && thirdWindow.rating(of: photos[1]) != .four,
+               "a rating changed while the folder was closed is not shown from memory")
+        try await waitFor { thirdWindow.hasRatingSnapshot }
+        expect(thirdWindow.rating(of: photos[1]) == .two, "the changed rating is read again on the return")
+        try await thirdWindow.setRating(.unrated, for: photos[1])
+        try await waitFor { browser.rating(of: photos[1]) == .unrated && secondWindow.rating(of: photos[1]) == .unrated }
+
         browser.setRatingFilter(.rating(.five))
         expect(browser.photos == [photos[0], photos[2]] && browser.folderPhotoCount == 3,
                "filtered listing leaves the complete folder count available")
@@ -303,4 +333,8 @@ struct OrganizationTests {
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
         guard condition() else { fatalError(message) }
     }
+}
+
+private final class RatingsWhenShown: @unchecked Sendable {
+    var hadRatings: Bool?
 }

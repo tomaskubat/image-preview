@@ -48,6 +48,8 @@ final class Browser {
     @ObservationIgnored private var ratingRequestID = 0
     @ObservationIgnored private var openedPhotoRatingRequest: Task<Void, Never>?
     @ObservationIgnored private var ratingFilters: [URL: PhotoRatingFilter] = [:]
+    // Ratings last read for a folder. They are shown at once on a return and replaced when the store answers.
+    @ObservationIgnored private var ratingMemories: [URL: FolderRatings] = [:]
     @ObservationIgnored private let listings = FolderListings()
     @ObservationIgnored private let volumeWork = BrowserWork(name: "Image Preview volumes", concurrency: 1, qualityOfService: .utility)
     @ObservationIgnored private let treeWork = BrowserWork(name: "Image Preview folder tree", concurrency: 2, qualityOfService: .utility)
@@ -358,7 +360,7 @@ final class Browser {
         loading = true
         folderError = nil
         allPhotos = []
-        folderRatings = FolderRatings()
+        folderRatings = ratingMemories[url] ?? FolderRatings()
         ratingFilter = ratingFilters[url] ?? .all
         ratingError = nil
         hasRatingSnapshot = false
@@ -388,15 +390,22 @@ final class Browser {
             self.launchFolder = nil
             switch result {
             case let .success(contents):
-                let needsRatingsForListing = self.ratingFilter != .all
-                if needsRatingsForListing {
-                    while self.ratingFilter != .all && !self.hasRatingSnapshot {
+                if self.ratingFilter == .all {
+                    // Ratings normally arrive together with the photos, so badges and stars do not pop in after
+                    // the grid. A ratings store that takes longer must not hold the photos back.
+                    let ratings = Task { await self.reloadRatings(for: url) }
+                    await self.wait(for: ratings, atMost: .milliseconds(100))
+                    guard !Task.isCancelled else { return }
+                    self.show(contents, in: url)
+                } else {
+                    // A rating filter cannot list anything without ratings.
+                    repeat {
                         await self.reloadRatings(for: url)
                         guard !Task.isCancelled else { return }
-                    }
+                    } while self.ratingFilter != .all && !self.hasRatingSnapshot
+                    self.show(contents, in: url)
+                    if !self.hasRatingSnapshot { await self.reloadRatings(for: url) }
                 }
-                self.show(contents, in: url)
-                if !self.hasRatingSnapshot { await self.reloadRatings(for: url) }
             case let .failure(error):
                 // The remembered folder was deleted or moved: start in the nearest folder that is left.
                 if atLaunch, error == .unavailable,
@@ -441,6 +450,12 @@ final class Browser {
     }
 
     func position(of url: URL) -> Int? { photoIndices[url] }
+
+    /// Whether a photo can be opened in the editor: the viewed photo, or one listed in the current folder.
+    func canEdit(_ photo: URL?) -> Bool {
+        guard let photo else { return false }
+        return viewedPhoto.map { $0 == photo } ?? (photoIndices[photo] != nil)
+    }
 
     func rating(of photo: URL) -> PhotoRating {
         if session?.isExternal == true, viewedPhoto == photo { return openedPhotoRatings[photo] }
@@ -505,9 +520,25 @@ final class Browser {
         let ratings = try? await organization.ratings(in: folder)
         guard !Task.isCancelled, id == ratingRequestID, self.folder == folder else { return }
         folderRatings = ratings ?? FolderRatings()
+        if ratingMemories.count > 64 { ratingMemories.removeAll() }
+        ratingMemories[folder] = ratings
         ratingError = ratings == nil ? PhotoOrganizationError.ratingStorage.errorDescription : nil
         hasRatingSnapshot = true
         if loadedFolder == folder, ratingFilter != .all { applyRatingFilter() }
+    }
+
+    /// Returns when the task finishes or the time is up, whichever comes first. The task keeps running.
+    private func wait(for task: Task<Void, Never>, atMost limit: Duration) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let first = FirstToFinish(continuation)
+            Task { await task.value; first.finished() }
+            Task { try? await Task.sleep(for: limit); first.finished() }
+        }
+    }
+
+    /// Ratings in these folders changed, so what was remembered for them is no longer shown on a return.
+    private func forgetRatings(in paths: Set<String>) {
+        ratingMemories = ratingMemories.filter { !paths.contains(organizationPath($0.key)) }
     }
 
     private func applyRatingFilter() {
@@ -538,6 +569,7 @@ final class Browser {
         switch change {
         case let .rating(photo):
             let photoFolder = organizationPath(photo.deletingLastPathComponent())
+            forgetRatings(in: [photoFolder])
             if openedPhotoFolder.map(organizationPath) == photoFolder { reloadOpenedPhotoRatings() }
             guard let folder, organizationPath(folder) == photoFolder else { return }
             await reloadRatings(for: folder)
@@ -554,6 +586,7 @@ final class Browser {
         let isRename = sourcePath == destinationPath
         listings.invalidate(under: sourceFolder)
         if !isRename { listings.invalidate(under: destinationFolder) }
+        forgetRatings(in: [sourcePath, destinationPath])
         // Foundation can standardize a folder to /tmp while listing its photos under /private/tmp.
         let oldPhoto = URL(fileURLWithPath: organizationPath(change.source), isDirectory: false)
         let newPhoto = URL(fileURLWithPath: organizationPath(change.destination), isDirectory: false)
@@ -774,5 +807,18 @@ final class Browser {
             openedPhotoReveal = (directory, selection)
             open(directory, record: folder != directory, force: folder == directory)
         }
+    }
+}
+
+/// Resumes a continuation for the first caller and ignores the rest.
+@MainActor
+private final class FirstToFinish {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(_ continuation: CheckedContinuation<Void, Never>) { self.continuation = continuation }
+
+    func finished() {
+        continuation?.resume()
+        continuation = nil
     }
 }

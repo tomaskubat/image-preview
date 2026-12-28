@@ -53,3 +53,20 @@ Původní kód dekódoval tři náhledy současně a všechny dekódované obrá
 Nový kód má pro náhledy vlastní cache s limitem podle paměti stroje (192 až 768 MiB) a obrázek z paměti vrací synchronně při stavbě dlaždice. Dekóduje nejvýše šest náhledů současně, požadavky na stejný soubor sdílejí jedno dekódování a započaté dekódování se dokončí a uloží, i když dlaždice mezitím zmizela. Mřížka žádá náhled 320 nebo 512 px podle velikosti dlaždice a přednačítá řady jednu obrazovku nad a dvě pod výřezem. Na skutečné složce 276 snímků obrazovky (medián 2,8 MP, největší 24,9 MP) trvá jedno dekódování typicky 17 ms a nejvýše 253 ms.
 
 Měření pokrývá datovou vrstvu. První zobrazení složky po spuštění aplikace stále platí plné dekódování, protože náhledy se neukládají na disk. Scénář je součástí `make benchmark`.
+
+## Překreslování při změně výběru
+
+Měřeno počtem vyhodnocení `body` při pěti změnách výběru (klik a čtyři šipky) ve složce Mountains s 22 fotkami, okno 1120 × 740.
+
+| Pohled | Dřív | Teď |
+|---|---:|---:|
+| Okno (`BrowserWindow`) | 9 | 0 |
+| Strom složek | 9 | 0 |
+| Řádky stromu | 153 | 0 |
+| Dlaždice mřížky | 198 | 110 |
+| Rolovací mřížka | součást okna | 8 |
+
+Okno už nečte výběr, hodnocení ani požadavek na pozici rolování. Čtou je jen pohledy, které je zobrazují: mřížka, náhled v postranním panelu, stavový řádek a tlačítka nástrojové lišty. Dlaždice se při změně výběru vyhodnotí všechny, které jsou na obrazovce, protože každá čte celou množinu výběru. Je to levné, obrázek dlaždice se při tom nenačítá znovu.
+
+Prohlížeč při přechodu na další fotku nakreslí snímek, který už je v paměti. Když v paměti není, nechá při velikosti podle okna nejdéle 200 ms předchozí fotku a teprve potom ukáže indikátor načítání. Hodnocení se čte před zobrazením fotek, nejdéle 100 ms, a při návratu do navštívené složky se ukáže z paměti hned.
+

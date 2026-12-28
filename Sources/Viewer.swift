@@ -65,6 +65,8 @@ struct PhotoViewer<OrganizationControls: View>: View {
     let move: (Int) -> Void
     let close: () -> Void
     let organizationControls: OrganizationControls
+    /// A fit-to-window frame that memory already holds, read without waiting.
+    var remembered: (URL, Int) -> CGImage? = { _, _ in nil }
     let load: @Sendable (URL, ViewerImageRequest) async -> CGImage?
 
     @Environment(\.displayScale) private var displayScale
@@ -74,6 +76,7 @@ struct PhotoViewer<OrganizationControls: View>: View {
     @State private var viewportSize = CGSize.zero
     @State private var display: Frame?
     @State private var original: Frame?
+    @State private var waitedLong = false
 
     // At most about 25 MiB per square fit frame. This leaves room for both neighbors.
     private static var fitLimit: Int { 2_560 }
@@ -83,10 +86,17 @@ struct PhotoViewer<OrganizationControls: View>: View {
         let neighbors = session.neighbors
         let displayedFrame = display?.id == request ? display : nil
         let originalImage = zoom.needsOriginal && original?.id == request ? original?.image : nil
+        // Until the frame of a new photo arrives, draw the one memory already holds, or keep the previous photo
+        // for a moment. A spinner between two photos would flash on every arrow key. A zoomed photo is not kept,
+        // because it would jump to another size under the new photo's name.
+        let waiting = displayedFrame == nil
+        let standIn = waiting
+            ? remembered(request.url, Self.fitLimit) ?? (zoom == .fit && !waitedLong ? display?.image : nil)
+            : nil
         VStack(spacing: 0) {
             GeometryReader { geometry in
                 let viewport = geometry.size
-                if let image = originalImage ?? displayedFrame?.image {
+                if let image = originalImage ?? displayedFrame?.image ?? standIn {
                     canvas(image, viewport: viewport, isOriginal: originalImage != nil)
                         .onTapGesture(count: 2, perform: close)
                 } else if displayedFrame != nil {
@@ -151,6 +161,14 @@ struct PhotoViewer<OrganizationControls: View>: View {
             let image = await load(request.url, .display(maxPixels: Self.fitLimit))
             guard !Task.isCancelled else { return }
             display = Frame(id: request, image: image)
+        }
+        .task(id: waiting) {
+            // Counted from the moment the shown frame stopped matching, not per photo. Holding an arrow key
+            // through photos that are not in memory shows the spinner after this time as well.
+            waitedLong = false
+            guard waiting else { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            if !Task.isCancelled { waitedLong = true }
         }
         .task(id: displayedFrame?.id, priority: .utility) {
             // Wait for navigation to settle before decoding offscreen photos.
