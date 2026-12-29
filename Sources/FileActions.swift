@@ -391,13 +391,26 @@ final class PhotoFileActions {
                 failure = failure ?? "\(photo.lastPathComponent): \(error.localizedDescription)"
             }
         }
-        browser.filesChanged(in: (created + replaced.map(\.displaced.original)).map { $0.deletingLastPathComponent() })
+        // One copy saved next to its photo is selected in the grid, and that says where it went.
+        var beside: URL?
+        if case .file = request.destination, let copy = created.first, let photo = request.photos.first,
+           copy.deletingLastPathComponent().standardizedFileURL == photo.deletingLastPathComponent().standardizedFileURL {
+            beside = copy
+        }
+        browser.filesChanged(
+            in: (created + replaced.map(\.displaced.original)).map { $0.deletingLastPathComponent() }, selecting: beside?.lastPathComponent
+        )
 
         let skipped = unchanged == 0 ? "" : unchanged == 1 ? " 1 photo was already that small." : " \(unchanged) photos were already that small."
         if failure == nil {
             switch request.destination {
             case .file:
-                if let copy = created.first { notice = .exported(copy) } else if unchanged > 0 { notice = .finished(skipped.trimmingCharacters(in: .whitespaces), folder: nil) }
+                if let copy = created.first {
+                    // A copy saved in another folder is not in the grid, so the notice tells where it is.
+                    if beside == nil { notice = .exported(copy) }
+                } else if unchanged > 0 {
+                    notice = .finished(skipped.trimmingCharacters(in: .whitespaces), folder: nil)
+                }
             case let .folder(folder):
                 notice = .finished("\(created.count) \(created.count == 1 ? "photo" : "photos") saved to “\(folder.lastPathComponent)”." + skipped, folder: folder)
             case .replace:

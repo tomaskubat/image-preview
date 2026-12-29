@@ -210,6 +210,29 @@ struct EditEngineTests {
         try await settle()
         try expect(names(elsewhere) == ["IMG 1.png"] && names() == original, "Undo removes only the exported copies")
 
+        // One copy saved next to its photo is selected in the grid and needs no notice. Saved elsewhere, the notice tells where it is.
+        actions.convert(
+            PhotoConversionRequest(photos: [photos[0]], longEdge: 100, destination: .file(album.appendingPathComponent("IMG 1 small.jpg"))),
+            name: "Resize", progress: "Resizing"
+        )
+        try await settle()
+        try await waitForBrowser { browser.active?.lastPathComponent == "IMG 1 small.jpg" }
+        try expect(actions.notice == nil && browser.selected.map(\.lastPathComponent) == ["IMG 1 small.jpg"] && width("IMG 1 small.jpg") == 100,
+                   "a resized copy next to its photo is selected without a notice")
+        undo.undo()
+        try await settle()
+        try expect(names() == original, "Undo removes the resized copy")
+        actions.convert(
+            PhotoConversionRequest(photos: [photos[0]], longEdge: 100, destination: .file(elsewhere.appendingPathComponent("IMG 1 small.jpg"))),
+            name: "Resize", progress: "Resizing"
+        )
+        try await settle()
+        guard case .exported? = actions.notice else { throw EditEngineError.encodingFailed }
+        actions.notice = nil
+        undo.undo()
+        try await settle()
+        try expect(names(elsewhere) == ["IMG 1.png"] && names() == original, "a copy saved in another folder is announced and Undo removes it")
+
         // A Live Photo is a still and a video of the same name. The still carries the pair's identifier.
         let liveFile = album.appendingPathComponent("LIVE_1.jpg")
         try write(image, as: .jpeg, to: liveFile, properties: [kCGImagePropertyMakerAppleDictionary: ["17": "0F5A-PAIR"]])
