@@ -431,6 +431,7 @@ struct BrowserTests {
         try await Task.sleep(for: .milliseconds(600))
         expect(watching.photos.count == 1, "files in a subfolder do not enter the grid")
 
+        try await checkDefaultApps()
         print("Browser tests passed")
     }
 
@@ -452,5 +453,97 @@ struct BrowserTests {
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
         guard condition() else { fatalError(message) }
+    }
+
+    /// The default apps of the Settings window, against a stand-in for Launch Services.
+    @MainActor
+    private static func checkDefaultApps() async throws {
+        let plist = try PropertyListSerialization.propertyList(
+            from: Data(contentsOf: URL(fileURLWithPath: "Sources/Info.plist")), format: nil
+        ) as? [String: Any]
+        let documents = plist?["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
+        let declared = documents.flatMap { $0["LSItemContentTypes"] as? [String] ?? [] }
+        let groups = FormatGroup.groups(of: declared)
+        expect(groups.map(\.name) == ["JPEG", "PNG", "HEIC", "GIF", "TIFF", "WebP", "AVIF", "Camera RAW", "Other formats"],
+               "the declared types fill nine rows")
+        expect(groups.flatMap(\.types).sorted() == declared.sorted() && Set(declared).count == declared.count,
+               "every declared type lands in exactly one row")
+        expect(groups[2].types == ["public.heic", "public.heics", "public.heif"], "HEIC covers its three types")
+        expect(groups[7].types.count == 30 && groups[7].types.allSatisfy { $0.hasSuffix("raw-image") }, "RAW types share a row")
+        expect(FormatGroup.groups(of: ["public.png"]).map(\.name) == ["PNG"], "a row without types is left out")
+
+        let own = (id: "test.viewer", url: URL(fileURLWithPath: "/Fixture/Builds/Viewer.app"))
+        let installed = URL(fileURLWithPath: "/Fixture/Applications/Viewer.app")
+        let preview = URL(fileURLWithPath: "/Fixture/Preview.app")
+        let painter = URL(fileURLWithPath: "/Fixture/Painter.app")
+        let ids = [own.url: own.id, installed: own.id, preview: "test.preview", painter: "test.painter"]
+        let store = DefaultAppStore(
+            handlers: ["a": [preview, installed, own.url, painter], "b": [preview, installed], "c": [painter, installed]],
+            defaults: ["a": preview, "b": preview, "c": painter]
+        )
+        let system = DefaultAppSystem(
+            handler: { store.defaults[$0] }, handlers: { store.handlers[$0] ?? [] },
+            setDefault: { app, type in
+                store.calls.append(type)
+                if store.refused.contains(type) { throw CocoaError(.fileWriteNoPermission) }
+                if store.cancelled.contains(type) { throw CocoaError(.userCancelled) }
+                if !store.ignored.contains(type) { store.defaults[type] = app }
+            },
+            appID: { ids[$0] }, appName: { $0.deletingPathExtension().lastPathComponent }
+        )
+        let group = FormatGroup(name: "Fixture", detail: "three types", types: ["a", "b", "c", "unknown"])
+        var row = DefaultApps.read([group], system: system, own: own)[0]
+        expect(row.current == nil && row.shares.map(\.id) == ["test.preview", "test.painter"] && row.shares.map(\.opens) == [2, 1],
+               "a row whose types have different default apps reports how they are split")
+        expect(row.choices.map(\.id) == ["test.viewer", "test.painter", "test.preview"] && row.choices.map(\.opens) == [3, 2, 2],
+               "the menu lists each app once, and those that open the most types first")
+        expect(row.choices[0].url == own.url, "this app is offered at its own location, not at another copy's")
+
+        var change = await DefaultApps.set("test.preview", for: row, system: system)
+        expect(change == DefaultAppChange() && store.calls.isEmpty && store.defaults["c"] == painter,
+               "an app is not set for a type it already opens by default or cannot open")
+        change = await DefaultApps.set(own.id, for: row, system: system)
+        row = DefaultApps.read([group], system: system, own: own)[0]
+        expect(change == DefaultAppChange() && store.calls == ["a", "b", "c"] && row.current == own.id && row.shares.isEmpty,
+               "choosing this app makes it the default for every type of the row")
+        expect(store.defaults.values.allSatisfy { $0 == own.url }, "this app registers the copy that is running")
+
+        store.calls = []
+        store.refused = ["a"]
+        store.ignored = ["b"]
+        change = await DefaultApps.set("test.preview", for: row, system: system)
+        expect(change.failed == ["a", "b"] && !change.cancelled, "a refused or ignored change is reported by type")
+        store.refused = []
+        store.ignored = []
+        store.cancelled = ["a"]
+        store.calls = []
+        change = await DefaultApps.set("test.preview", for: row, system: system)
+        expect(change.cancelled && change.failed.isEmpty && store.calls == ["a"], "declining consent stops the row without more questions")
+
+        store.cancelled = []
+        store.defaults["c"] = painter
+        let model = SystemIntegration(groups: [group], system: system, own: own)
+        await model.refresh()
+        expect(!model.ownsAll && model.rows[0].current == nil, "one type still opens in another app")
+        await model.useForAll()
+        expect(model.ownsAll && model.failure == nil && !model.working, "Use for All Formats makes this app the default everywhere")
+        store.refused = ["c"]
+        await model.choose("test.painter", for: model.rows[0])
+        expect(model.failure?.contains("macOS kept the current app") == true && model.rows[0].current == nil,
+               "a failed change is explained and the row shows what macOS reports")
+    }
+}
+
+private final class DefaultAppStore: @unchecked Sendable {
+    let handlers: [String: [URL]]
+    var defaults: [String: URL]
+    var calls: [String] = []
+    var refused: Set<String> = []
+    var ignored: Set<String> = []
+    var cancelled: Set<String> = []
+
+    init(handlers: [String: [URL]], defaults: [String: URL]) {
+        self.handlers = handlers
+        self.defaults = defaults
     }
 }

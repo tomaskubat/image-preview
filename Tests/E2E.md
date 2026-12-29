@@ -86,6 +86,7 @@ Použij dočasné kopie fotografií. Před testem si zaznamenej výchozí aplika
 |---|---|
 | Název a ikona | Finder a nabídka aplikace zobrazují Image Preview. Balíček má vlastní ikonu. |
 | Registrace | Launch Services nabízí aplikaci pro JPEG i PNG. Výchozí aplikace zůstávají stejné. |
+| Nastavení výchozí aplikace | Jen se souhlasem majitele Macu, protože krok mění systémové nastavení. Zaznamenej výchozí aplikaci jednoho málo používaného formátu, třeba Radiance (.hdr). Otevři Settings (⌘,), sekci System integration. V řádku s tím formátem zvol Image Preview a pak původní aplikaci. macOS se na každou změnu zeptá vlastním dialogem, potvrď ho. Po každé volbě řádek ukazuje zvolenou aplikaci a stejnou hlásí Finder v Get Info > Open with. Řádek, jehož formáty mají různé výchozí aplikace, ukazuje Multiple Apps a jejich rozdělení. Izolovaná kopie ze `Scripts/make-qa-app.sh` se k formátům nehlásí, pro tento scénář jí doplň `CFBundleDocumentTypes` a znovu ji podepiš. |
 | Studený start | Otevři více vybraných obrázků přes macOS. Ověř jediné okno, všechny vybrané soubory a navigaci šipkami bez přimíchání dalších fotografií. |
 | Běžící aplikace | Otevři samostatný soubor a pak dvojici z různých složek. Ověř zobrazení, navigaci a návrat přes Esc. |
 | Ochrana úprav | Uprav dočasnou fotografii. Při otevření jiného obrázku přes macOS nesmí rozpracované úpravy zmizet. |

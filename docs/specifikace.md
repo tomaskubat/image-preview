@@ -6,7 +6,7 @@ Cílem je rychle projít složku na disku, otevřít fotku a vrátit se k rozdě
 
 ## Image Preview 0.5 • Finder
 
-Aplikace má v systému název Image Preview a vlastní ikonu. Pro podporované formáty se nabízí jako alternativní prohlížeč přes Open With. Výchozí asociace uživatele zůstávají beze změny. Aplikace zpracuje soubory předané macOS při startu i během práce. Hromadný výběr otevře jako jednu sérii, včetně obrázků z různých složek. Esc vrátí uživatele k procházení složky. Nový požadavek nesmí zahodit úpravy rozpracované v editoru.
+Aplikace má v systému název Image Preview a vlastní ikonu. Pro podporované formáty se nabízí jako alternativní prohlížeč přes Open With. Výchozí asociace mění jen uživatel. V okně Settings (⌘,) je sekce System integration se seznamem formátů. Běžné formáty mají vlastní řádek, formáty RAW z fotoaparátů sdílejí jeden a zbytek je v řádku Other formats. Každý řádek ukazuje aplikaci, kterou macOS pro formát používá, a nabízí všechny aplikace, které ho umí otevřít. Každou změnu potvrzuje uživatel v dialogu macOS. Tlačítko Use for All Formats nastaví Image Preview pro všechny řádky. macOS drží pro formát jedinou výchozí aplikaci, role pro čtení a zápis nerozlišuje. Aplikace zpracuje soubory předané macOS při startu i během práce. Hromadný výběr otevře jako jednu sérii, včetně obrázků z různých složek. Esc vrátí uživatele k procházení složky. Nový požadavek nesmí zahodit úpravy rozpracované v editoru.
 
 ## Jazyk
 

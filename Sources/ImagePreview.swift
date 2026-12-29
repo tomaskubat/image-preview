@@ -24,6 +24,10 @@ struct ImagePreviewApp: App {
             PhotoCommands()
             UpdateCommands(updates: updates)
         }
+        // Adds Settings… (⌘,) to the app menu.
+        Settings {
+            SettingsWindow()
+        }
     }
 }
 
