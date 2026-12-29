@@ -210,6 +210,49 @@ struct BrowserTests {
         try await waitForListing(relaunched)
         expect(relaunched.folder == folderURL(visited) && relaunched.active == openedPhoto, "leaving the viewer still reveals the opened photo")
 
+        // A folder synced with iCloud Drive keeps its Trash there. macOS refuses the move without asking, so the app asks and tries again.
+        let refused = CocoaError(.fileWriteNoPermission)
+        let synced = URL(fileURLWithPath: "/synced/Photo.jpg")
+        let inCloudTrash = URL(fileURLWithPath: "/cloud trash/Photo.jpg")
+        var attempts = 0, requests = 0, placed = 0
+        var failure: Error?
+        func trashSynced(refusals: Int, problem: Error = refused, inCloud: Bool = true, access: Bool = true, placing: Bool = true) -> URL? {
+            attempts = 0; requests = 0; placed = 0; failure = nil
+            do {
+                return try SystemTrash.move(
+                    synced,
+                    trash: { file in attempts += 1; if attempts <= refusals { throw problem }; return file },
+                    inCloudDrive: { _ in inCloud },
+                    requestCloudDrive: { requests += 1; return access },
+                    moveToCloudTrash: { _ in placed += 1; if !placing { throw POSIXError(.EPERM) }; return inCloudTrash }
+                )
+            } catch { failure = error; return nil }
+        }
+        expect(trashSynced(refusals: 0) == synced && attempts == 1 && requests == 0 && placed == 0, "a move the system allows asks for nothing")
+        expect(trashSynced(refusals: 1) == synced && attempts == 2 && requests == 1 && placed == 0,
+               "a refused move in iCloud Drive asks for access once and then runs again")
+        expect(trashSynced(refusals: 2) == inCloudTrash && attempts == 2 && requests == 1 && placed == 1,
+               "a move the system refuses again goes into the Trash of iCloud Drive directly")
+        expect(trashSynced(refusals: 2, access: false) == nil && failure is PhotoTrashError
+               && failure?.localizedDescription.contains("iCloud Drive") == true && attempts == 1 && requests == 1 && placed == 0,
+               "when access to iCloud Drive is refused, the message says where to allow it")
+        expect(trashSynced(refusals: 2, placing: false) == nil && failure is PhotoTrashError && placed == 1, "a direct move that fails gets the same advice")
+        expect(trashSynced(refusals: 2, inCloud: false) == nil && (failure as? CocoaError)?.code == .fileWriteNoPermission && attempts == 1 && requests == 0,
+               "a refused move outside iCloud Drive asks for nothing")
+        expect(trashSynced(refusals: 2, problem: CocoaError(.fileNoSuchFile)) == nil && (failure as? CocoaError)?.code == .fileNoSuchFile && requests == 0,
+               "other failures of the Trash are reported as they are")
+        let cloudBin = fixture.appendingPathComponent("Cloud trash", isDirectory: true)
+        let outbox = fixture.appendingPathComponent("Outbox", isDirectory: true)
+        try files.createDirectory(at: cloudBin, withIntermediateDirectories: false)
+        try files.createDirectory(at: outbox, withIntermediateDirectories: false)
+        try Data("earlier".utf8).write(to: cloudBin.appendingPathComponent("Shot.jpg"))
+        try Data("later".utf8).write(to: outbox.appendingPathComponent("Shot.jpg"))
+        let placedShot = try SystemTrash.place(outbox.appendingPathComponent("Shot.jpg"), in: cloudBin)
+        expect(placedShot.lastPathComponent == "Shot 2.jpg" && (try? Data(contentsOf: placedShot)) == Data("later".utf8)
+               && (try? Data(contentsOf: cloudBin.appendingPathComponent("Shot.jpg"))) == Data("earlier".utf8)
+               && !files.fileExists(atPath: outbox.appendingPathComponent("Shot.jpg").path),
+               "a direct move into a Trash takes a numbered name and replaces nothing")
+
         // The Trash of the tests is a folder of the fixture, so a run leaves nothing in the user's Trash.
         let bin = fixture.appendingPathComponent("Trash", isDirectory: true)
         try files.createDirectory(at: bin, withIntermediateDirectories: false)

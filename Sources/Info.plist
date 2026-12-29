@@ -98,6 +98,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
+	<key>NSFileProviderDomainUsageDescription</key>
+	<string>Image Preview shows the photos in this location and moves the ones you delete to its Trash.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>SUAllowsAutomaticUpdates</key>

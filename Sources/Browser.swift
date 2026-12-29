@@ -206,12 +206,7 @@ final class Browser {
         defaults: UserDefaults = .standard,
         samples: URL? = Bundle.main.resourceURL?.appendingPathComponent("Samples", isDirectory: true),
         organization: PhotoOrganization? = nil,
-        moveToTrash: @escaping @Sendable (URL) throws -> URL = { photo in
-            var trashed: NSURL?
-            try FileManager.default.trashItem(at: photo, resultingItemURL: &trashed)
-            guard let trashed = trashed as URL? else { throw PhotoTrashError(message: "The Trash did not say where the file went.") }
-            return trashed
-        },
+        moveToTrash: @escaping @Sendable (URL) throws -> URL = { try SystemTrash.move($0) },
         watchesFolder: Bool = Browser.watchesFoldersByDefault
     ) {
         self.moveToTrash = moveToTrash
@@ -1556,9 +1551,4 @@ struct FileIdentity: Equatable, Sendable {
         device = info.st_dev
         inode = info.st_ino
     }
-}
-
-struct PhotoTrashError: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
 }
