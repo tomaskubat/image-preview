@@ -93,11 +93,13 @@ struct LayoutTests {
         let sidebarFrame = sidebar.convert(sidebar.bounds, to: browser.view)
         let previewFrame = preview.convert(preview.bounds, to: browser.view)
         let canvas = browser.view.bounds
+        // The divider's grab area overlaps its neighbors. Its line, drawn in the middle, sits on the sidebar's edge.
+        let sidebarEdge = sidebarFrame.midX - 0.5
         try expect(canvas.contains(sidebarFrame) && canvas.contains(previewFrame),
                    "Both browser dividers stay inside the \(size) canvas.")
-        try expect(sidebarFrame.height == size.height && sidebarFrame.width > 0 && sidebarFrame.minX >= 174,
+        try expect(sidebarFrame.height == size.height && sidebarFrame.width > 0 && sidebarEdge >= 174,
                    "The sidebar divider spans the canvas and leaves space for the folder tree.")
-        try expect(previewFrame.minX == canvas.minX && previewFrame.maxX == sidebarFrame.minX
+        try expect(previewFrame.minX == canvas.minX && previewFrame.maxX == sidebarEdge
                    && previewFrame.height > 0 && previewFrame.minY >= 132
                    && canvas.maxY - previewFrame.maxY >= 168,
                    "The preview divider fits within the sidebar with room for both panels.")

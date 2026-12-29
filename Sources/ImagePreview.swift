@@ -139,6 +139,8 @@ struct BrowserWindow: View {
     private static let defaultSidebar: Double = 224
     private static let defaultPreview: Double = 248
     private static let dividerThickness: CGFloat = 9
+    /// The width the sidebar's divider takes in the layout. The rest of its grab area lies over its neighbors.
+    private static let dividerLine: CGFloat = 1
     fileprivate static let gridPadding: CGFloat = 18
     fileprivate static let gridSpacing: CGFloat = 12
 
@@ -174,7 +176,7 @@ struct BrowserWindow: View {
             let sidebar = clamped(sidebarWidth, from: 174, through: sidebarLimit)
             let previewLimit = max(168, min(460, geometry.size.height - 132))
             let preview = clamped(previewHeight, from: 168, through: previewLimit)
-            let gridWidth = geometry.size.width - sidebar - Self.dividerThickness - 2 * Self.gridPadding
+            let gridWidth = geometry.size.width - sidebar - Self.dividerLine - 2 * Self.gridPadding
             let columnCount = max(1, Int((gridWidth + Self.gridSpacing) / (thumbnailWidth + Self.gridSpacing)))
             let cellWidth = (gridWidth - CGFloat(columnCount - 1) * Self.gridSpacing) / CGFloat(columnCount)
             let cellHeight = (cellWidth - 10) / 1.48 + 37
@@ -206,6 +208,9 @@ struct BrowserWindow: View {
                         sidebarWidth = clamped($0, from: 174, through: sidebarLimit)
                     }
                     .frame(width: Self.dividerThickness)
+                    // The line sits on the sidebar's edge. Without this, a strip of the window's background shows beside it.
+                    .padding(.horizontal, -(Self.dividerThickness - Self.dividerLine) / 2)
+                    .zIndex(1)
 
                     VStack(spacing: 0) {
                         photoGrid(
