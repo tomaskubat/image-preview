@@ -9,6 +9,27 @@ struct FolderTree: View {
     let movePhoto: (_ photo: URL, _ folder: URL) -> Void
 
     var body: some View {
+        let rows = browser.visibleFolders
+        let target = browser.treeCenterTarget
+        ScrollViewReader { proxy in
+            tree(rows)
+                // Runs again when the target changes and with every folder that is listed while it waits.
+                .task(id: Centering(target: target, rows: rows.count)) {
+                    guard let target, rows.contains(where: { $0.url == target }) else { return }
+                    proxy.scrollTo(target, anchor: .center)
+                    // Folders above the row may still be loading. Each that arrives starts this again and centers the row anew.
+                    try? await Task.sleep(for: .seconds(1))
+                    if !Task.isCancelled { browser.treeCentered(target) }
+                }
+        }
+    }
+
+    private struct Centering: Equatable {
+        let target: URL?
+        let rows: Int
+    }
+
+    private func tree(_ rows: [(url: URL, depth: Int)]) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 1) {
                 if !browser.favorites.isEmpty {
@@ -20,7 +41,7 @@ struct FolderTree: View {
                     Color.clear.frame(height: 12)
                 }
                 heading("Locations")
-                ForEach(browser.visibleFolders, id: \.url) { row in
+                ForEach(rows, id: \.url) { row in
                     FolderRow(browser: browser, url: row.url, depth: row.depth, open: open, movePhoto: movePhoto)
                 }
             }

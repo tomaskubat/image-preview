@@ -76,6 +76,7 @@ Testovací režim `-ImagePreviewTestMode` relaci neukládá, proto se restart ov
 | Smazaná složka | Ukonči aplikaci ve složce uvnitř dočasného adresáře a tu složku smaž. Po spuštění se otevře nejbližší existující nadřazená složka bez hlášení Couldn’t Open Folder a tlačítko Back je neaktivní. |
 | Nepřipojený disk | Ulož relaci se složkou pod `/Volumes` na disku, který není připojený. Po spuštění zůstane hlášení Couldn’t Open Folder a uložená složka se nezmění. |
 | Fotka z Finderu | Otevři přes macOS fotku z jiné složky, než je uložená, a ukonči aplikaci v detailu bez Esc. Po spuštění se otevře složka té fotky a fotka je vybraná. |
+| Strom sleduje otevřenou složku | Ulož složku hluboko ve stromu a spusť aplikaci. Pak otevři přes macOS fotku z jiné vzdálené složky a vrať se do mřížky. Klikni na složku na kraji stromu a potom na první položku cesty pod mřížkou. | Po spuštění i po návratu z detailu je řádek otevřené složky uprostřed stromu. Kliknutí ve stromu strom neposune. Kliknutí v cestě ho posune na zvolenou složku. |
 | Fotka z Finderu a smazaná složka | Smaž uloženou složku a spusť aplikaci otevřením fotky přes macOS. Detail zůstane otevřený na té fotce. |
 
 ## Otevření z Finderu

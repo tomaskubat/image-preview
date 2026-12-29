@@ -42,6 +42,17 @@ struct BrowserTests {
         expect(!browser.expanded.contains(folderURL(files.homeDirectoryForCurrentUser)), "the home directory stays collapsed")
 
         browser.open(first)
+        expect(browser.treeCenterTarget == folderURL(first), "a folder opened from outside the sidebar is brought to the middle of the tree")
+        browser.treeCentered(folderURL(second))
+        expect(browser.treeCenterTarget == folderURL(first), "only the folder the tree showed ends its request")
+        browser.treeCentered(folderURL(first))
+        expect(browser.treeCenterTarget == nil, "the tree centers a folder once")
+        browser.open(second, centerInTree: false)
+        expect(browser.treeCenterTarget == nil, "a folder opened in the sidebar leaves the tree where it is")
+        browser.open(first)
+        browser.toggle(second)
+        expect(browser.treeCenterTarget == nil, "expanding a folder by hand ends the request")
+        browser.toggle(second)
         try await waitForListing(browser)
         let originals = browser.photos
         browser.select(originals[1])

@@ -21,6 +21,7 @@ Vlastní rozhraní aplikace je anglicky, včetně menu, nápovědy, přístupnos
 | A3 | Táhnout vodorovnou hranou nad náhledem nahoru a dolů | Mění se prostor pro náhled proti stromu, nikoli šířka panelu. Obraz drží poměr stran a je celý vidět. |
 | A4 | Zkusit krajní polohy a změnu velikosti okna | Strom i mřížka zůstávají použitelné, žádný ovladač nepřekryje obsah. Dvojklik obnoví příslušný výchozí rozměr. Ověřit při 1024 × 700 a 1440 × 900. |
 | A5 | Přepnout složku a vrátit se, otevřít detail a stisknout Esc | Rozměry panelů se zachovají, i po opětovném spuštění. |
+| A6 | Otevřít složku jinak než kliknutím ve stromu: spuštěním, přes Open Folder, Zpět a Vpřed, cestou pod mřížkou nebo návratem z fotky otevřené z Finderu | Strom posune řádek otevřené složky doprostřed. Po kliknutí na složku ve stromu nebo v oblíbených zůstane strom na místě. |
 
 ## Chování nativní aplikace
 

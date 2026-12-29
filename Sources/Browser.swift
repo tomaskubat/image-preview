@@ -11,6 +11,9 @@ final class Browser {
     var roots: [URL]
     var children: [URL: [URL]] = [:]
     var expanded: Set<URL> = []
+    /// The folder whose row the tree brings to its middle once the row is listed.
+    /// A folder opened from the sidebar itself is not asked for: its row is under the pointer.
+    private(set) var treeCenterTarget: URL?
     var folder: URL?
     var photos: [URL] = []
     var selected: Set<URL> = []
@@ -300,6 +303,8 @@ final class Browser {
     }
 
     func toggle(_ url: URL) {
+        // The tree stays where the person put it.
+        treeCenterTarget = nil
         if expanded.remove(url) != nil {
             for key in Array(childTasks.keys) where path(to: key).contains(url) {
                 childTasks.removeValue(forKey: key)?.cancel()
@@ -308,6 +313,11 @@ final class Browser {
             expanded.insert(url)
             for item in visibleFolders where expanded.contains(item.url) { loadChildren(item.url) }
         }
+    }
+
+    /// The tree has shown the folder's row in its middle.
+    func treeCentered(_ url: URL) {
+        if treeCenterTarget == url { treeCenterTarget = nil }
     }
 
     private func reveal(_ directory: URL) {
@@ -763,9 +773,12 @@ final class Browser {
         }
     }
 
-    func open(_ directory: URL, record: Bool = true, force: Bool = false, keepViewer: Bool = false) {
+    func open(
+        _ directory: URL, record: Bool = true, force: Bool = false, keepViewer: Bool = false, centerInTree: Bool = true
+    ) {
         let url = folderURL(directory)
         if folder == url, record { return }
+        if folder != url { treeCenterTarget = centerInTree ? url : nil }
         if folder != url {
             // A search belongs to the folder it was typed in.
             setSearchText("")
@@ -1505,6 +1518,8 @@ final class Browser {
 
     private func revealOpenedPhoto(_ photo: URL, selected: Set<URL>) {
         let (directory, selection) = openedPhotoLocation(photo, selected: selected)
+        // The way back from a photo opened in Finder or found by a search shows where its folder is.
+        treeCenterTarget = directory
         if loadedFolder == directory, ratingFilter == .all || hasRatingSnapshot, selection.files.isSubset(of: allPhotos) {
             if clearRatingFilterHiding(selection.files, in: directory) { replacePhotos(allPhotos) }
             restoreSelection(selection)

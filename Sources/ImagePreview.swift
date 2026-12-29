@@ -194,7 +194,7 @@ struct BrowserWindow: View {
                 // instead of building the tree, the preview and the grid again.
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        FolderTree(browser: browser, open: { browse($0) }, movePhoto: { requestMove(of: $0, to: $1) })
+                        FolderTree(browser: browser, open: { browse($0, fromSidebar: true) }, movePhoto: { requestMove(of: $0, to: $1) })
                             .frame(maxHeight: .infinity)
                         PaneDivider(vertical: false, size: preview, resetSize: Self.defaultPreview) {
                             previewHeight = clamped($0, from: 168, through: previewLimit)
@@ -745,8 +745,8 @@ struct BrowserWindow: View {
         browse(chosen)
     }
 
-    private func browse(_ url: URL) {
-        browser.open(url)
+    private func browse(_ url: URL, fromSidebar: Bool = false) {
+        browser.open(url, centerInTree: !fromSidebar)
         keyboardFocus = true
     }
 
