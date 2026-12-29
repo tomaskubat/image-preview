@@ -106,6 +106,11 @@ enum PhotoOrdering {
     /// A photo without the tag takes the date its file was created.
     private static func takenDate(_ url: URL) -> String {
         let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+        if isPlaceholder(url) {
+            // The tag is inside the file, and reading a photo that is kept online would download it. Its creation
+            // date stands in. It is not remembered, so the tag is read once the file is here.
+            return (values?.creationDate ?? values?.contentModificationDate).map(fallbackFormat.string(from:)) ?? ""
+        }
         if let known = takenDates.object(forKey: url.path as NSString), known.modified == values?.contentModificationDate {
             return known.key
         }

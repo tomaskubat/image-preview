@@ -85,3 +85,19 @@ Review nových funkcí měřilo na složce s 20 000 soubory, z toho 10 % hodnoce
 | Kontextová nabídka nad velkým výběrem | Pravidlo pro ukázky se počítalo pro každou fotku znovu, 146 ms pro 10 000 fotek a dvakrát za nabídku. Open With se plnilo při každém kliknutí. | Cesta k ukázkám se spočítá jednou, pravidlo se ptá jednou za nabídku a Open With se plní až při otevření podnabídky. |
 
 `make benchmark` po těchto úpravách neukázal změnu v načítání náhledů. Neopraveno zůstává: druhé okno nad stejnou složkou se při hromadném příkazu obnovuje po každém souboru, Koš neukazuje průběh a první čtení hodnocení velké složky dál trvá stovky milisekund, protože se čte atribut každého souboru.
+
+## Fotky jen v iCloudu a návrat z prohlížeče
+
+Složka na Ploše synchronizované s iCloud Drive měla 860 souborů a 452 z nich nebylo stažených. Takový soubor má na disku jen záznam a každé čtení jeho obsahu ho nejdřív stáhne. Aplikace obsah četla kvůli náhledu, kvůli datu pořízení při řazení a kvůli řádku s rozměry v panelu Preview.
+
+| Co se dělo | Před opravou | Po opravě |
+|---|---|---|
+| Řazení 12 nestažených JPEG podle Date Taken | 2,05 s a všech 12 souborů se stáhlo. Hledání přes podsložky tak čekalo na stažení všech nalezených fotek. | 1,6 ms, nic se nestáhne. Nestažená fotka se řadí podle data vytvoření souboru. |
+| Náhledy 12 nestažených JPEG | Každý náhled stáhl celý soubor a držel jedno z dekódovacích vláken. | 0,95 s napoprvé a 45 ms podruhé, nic se nestáhne. Obrázek dodá QuickLook z iCloud Drive. |
+| Náhledy 280 PNG z `make benchmark` | 1372 ms na celou složku se 6 dekódovacími vlákny. | 1040 ms s 8 vlákny. |
+| Zavření prohlížeče zpět do mřížky, složka s 2 500 fotkami | Hlavní vlákno stálo asi 340 ms. Strom složek, panel Preview i mřížka se stavěly znovu. | Asi 250 ms. Prohlížeč se kreslí nad mřížkou, která zůstává na místě. |
+
+Stažené snímky obrazovky se dekódují rychle: 120 PNG z té složky, v průměru 3,7 Mpx, trvá 539 ms na 6 vláknech a 463 ms na 8. Dvoustupňové kreslení by u nich nic neušetřilo, protože PNG nemá vložený náhled a ImageIO ho musí dekódovat celý.
+
+Ze zbylých 250 ms při zavření prohlížeče připadá zhruba třetina na panel nástrojů. SwiftUI ho při každé změně položek sestaví znovu a skrytí položek místo jejich odebrání vyšlo stejně draho. Zbavit se toho znamená kreslit ovládání prohlížeče mimo panel nástrojů, což mění vzhled a není hotové.
+

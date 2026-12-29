@@ -2,6 +2,7 @@ import AppKit
 import CoreServices
 import Darwin
 import ImageIO
+import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
 func folderURL(_ url: URL) -> URL {
@@ -10,6 +11,13 @@ func folderURL(_ url: URL) -> URL {
 
 /// The closest folder above a missing one that still exists. Returns nil when the folder
 /// sits on a volume that is not mounted, because the volume may come back.
+/// Whether the file's content is not on this Mac, as with a photo that iCloud Drive keeps online only.
+/// Reading such a file makes macOS download it first, which takes seconds and fills the disk again.
+func isPlaceholder(_ url: URL) -> Bool {
+    var info = stat()
+    return lstat(url.path, &info) == 0 && info.st_flags & UInt32(SF_DATALESS) != 0
+}
+
 func nearestExistingParent(of folder: URL) -> URL? {
     var candidate = folderURL(folder)
     while candidate.path != "/" {
@@ -391,7 +399,7 @@ final class PhotoImages: @unchecked Sendable {
 
     private let lookups = PhotoImages.queue("Image Preview image lookup", 4, .userInitiated)
     private let thumbnails = PhotoImages.queue(
-        "Image Preview thumbnails", max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)), .userInitiated
+        "Image Preview thumbnails", max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)), .userInitiated
     )
     private let preview = PhotoImages.queue("Image Preview preview", 1, .userInitiated)
     private let viewer = PhotoImages.queue("Image Preview viewer", 2, .userInitiated)
@@ -459,8 +467,15 @@ final class PhotoImages: @unchecked Sendable {
         let key = Self.key(url, maxPixels)
         let cache = purpose == .thumbnail ? thumbnailCache : frameCache
         // The file check runs on its own queue, so an image already in memory never waits behind a decode.
-        guard let version = await version(of: url), !Task.isCancelled else { return nil }
+        guard let file = await version(of: url), !Task.isCancelled else { return nil }
+        let version = file.version
         if let entry = entry(key, in: cache), entry.version == version { return entry.image }
+        if file.placeholder, purpose != .viewer {
+            // Only the viewer downloads a photo that is kept online. The grid and the preview draw the picture
+            // the system has for it, and the photos next to the viewed one are not fetched ahead.
+            guard purpose != .prefetch, let maxPixels else { return nil }
+            return await systemThumbnail(of: url, maxPixels: maxPixels, version: version, key: key, cache: cache)
+        }
 
         let work: OperationQueue
         switch purpose {
@@ -494,7 +509,19 @@ final class PhotoImages: @unchecked Sendable {
         dropped.forEach { $0.cancel() }
     }
 
-    private func version(of url: URL) async -> String? {
+    /// The picture QuickLook has for a file. For a photo kept online it comes from iCloud Drive, without a download.
+    private func systemThumbnail(
+        of url: URL, maxPixels: Int, version: String, key: String, cache: NSCache<NSString, Entry>
+    ) async -> CGImage? {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url, size: CGSize(width: maxPixels, height: maxPixels), scale: 1, representationTypes: .all
+        )
+        guard let image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).cgImage else { return nil }
+        cache.setObject(Entry(image: image, version: version), forKey: key as NSString, cost: image.bytesPerRow * image.height)
+        return image
+    }
+
+    private func version(of url: URL) async -> (version: String, placeholder: Bool)? {
         let cancellation = Cancellation()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -506,7 +533,11 @@ final class PhotoImages: @unchecked Sendable {
                         return
                     }
                     let modified = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-                    continuation.resume(returning: "\(values.fileIdentifier ?? 0)|\(modified)|\(values.fileSize ?? 0)")
+                    // A download changes none of these, so the state is part of the version: the system's picture
+                    // gives way to the photo's own pixels once the file is here.
+                    let placeholder = isPlaceholder(url)
+                    let version = "\(values.fileIdentifier ?? 0)|\(modified)|\(values.fileSize ?? 0)\(placeholder ? "|online" : "")"
+                    continuation.resume(returning: (version, placeholder))
                 }
             }
         } onCancel: {

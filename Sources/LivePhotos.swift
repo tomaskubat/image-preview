@@ -62,7 +62,12 @@ final class LivePhotoBadges: @unchecked Sendable {
 
     func isLive(_ photo: URL) async -> Bool {
         if let known = known(photo) { return known }
-        let live = await Task.detached(priority: .utility) { LivePhoto.video(of: photo) != nil }.value
+        // The mark of a Live Photo is inside the still. A still that is kept online is not downloaded for a badge,
+        // and the answer is asked again once the file is here.
+        let live = await Task.detached(priority: .utility) { () -> Bool? in
+            isPlaceholder(photo) ? nil : LivePhoto.video(of: photo) != nil
+        }.value
+        guard let live else { return false }
         cache.setObject(NSNumber(value: live), forKey: photo.path as NSString)
         return live
     }

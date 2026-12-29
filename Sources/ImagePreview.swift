@@ -184,6 +184,59 @@ struct BrowserWindow: View {
                 ?? PhotoImages.thumbnailSizes.last ?? 512
 
             ZStack {
+                // The browser stays in place under the viewer, so closing the viewer shows the grid as it was
+                // instead of building the tree, the preview and the grid again.
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        FolderTree(browser: browser, open: { browse($0) }, movePhoto: { requestMove(of: $0, to: $1) })
+                            .frame(maxHeight: .infinity)
+                        PaneDivider(vertical: false, size: preview, resetSize: Self.defaultPreview) {
+                            previewHeight = clamped($0, from: 168, through: previewLimit)
+                        }
+                        .frame(height: Self.dividerThickness)
+                        SidebarPreview(
+                            browser: browser, loadingSlowly: loadingSlowly, canPresent: canPresentPhotoSheet, actions: actions
+                        )
+                        .frame(height: preview)
+                    }
+                    .frame(width: sidebar)
+                    .background(.regularMaterial)
+
+                    PaneDivider(vertical: true, size: sidebar, resetSize: Self.defaultSidebar) {
+                        sidebarWidth = clamped($0, from: 174, through: sidebarLimit)
+                    }
+                    .frame(width: Self.dividerThickness)
+
+                    VStack(spacing: 0) {
+                        photoGrid(
+                            columnCount: columnCount, cellHeight: cellHeight, visibleRows: visibleRows,
+                            thumbnailPixels: thumbnailPixels
+                        )
+                        GridStatusBar(
+                            browser: browser, loadingSlowly: loadingSlowly, settled: settledStatus,
+                            thumbnailWidth: $thumbnailWidth, open: { browse($0) }
+                        )
+                    }
+                }
+                .focusable()
+                .focusEffectDisabled()
+                .focused($keyboardFocus)
+                .onAppear { keyboardFocus = true }
+                .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .return, .space]) {
+                    handleGridKey($0, columnCount: columnCount)
+                }
+                // The Delete key arrives as the system's delete command, not as a key press.
+                .onDeleteCommand { requestTrash(browser.photos.filter(browser.selected.contains)) }
+                // Edit > Copy and ⌘C while the grid has the keyboard.
+                .onCommand(#selector(NSText.copy(_:))) {
+                    if browser.session == nil { PhotoPasteboard.write(browser.photos.filter(browser.selected.contains)) }
+                }
+                .opacity(browser.session == nil ? 1 : 0)
+                .allowsHitTesting(browser.session == nil)
+                .accessibilityHidden(browser.session != nil)
+                .onChange(of: browser.session == nil) { _, browsing in
+                    if browsing { keyboardFocus = true }
+                }
                 if let session = browser.session {
                     PhotoViewer(
                         session: session, revision: browser.photoRevision, move: browser.moveViewer, close: browser.closeViewer,
@@ -201,50 +254,6 @@ struct BrowserWindow: View {
                             await PhotoImages.shared.image(url, maxPixels: nil, purpose: .viewer)
                         }
                     }
-                } else {
-                    HStack(spacing: 0) {
-                        VStack(spacing: 0) {
-                            FolderTree(browser: browser, open: { browse($0) }, movePhoto: { requestMove(of: $0, to: $1) })
-                                .frame(maxHeight: .infinity)
-                            PaneDivider(vertical: false, size: preview, resetSize: Self.defaultPreview) {
-                                previewHeight = clamped($0, from: 168, through: previewLimit)
-                            }
-                            .frame(height: Self.dividerThickness)
-                            SidebarPreview(
-                                browser: browser, loadingSlowly: loadingSlowly, canPresent: canPresentPhotoSheet, actions: actions
-                            )
-                            .frame(height: preview)
-                        }
-                        .frame(width: sidebar)
-                        .background(.regularMaterial)
-
-                        PaneDivider(vertical: true, size: sidebar, resetSize: Self.defaultSidebar) {
-                            sidebarWidth = clamped($0, from: 174, through: sidebarLimit)
-                        }
-                        .frame(width: Self.dividerThickness)
-
-                        VStack(spacing: 0) {
-                            photoGrid(
-                                columnCount: columnCount, cellHeight: cellHeight, visibleRows: visibleRows,
-                                thumbnailPixels: thumbnailPixels
-                            )
-                            GridStatusBar(
-                                browser: browser, loadingSlowly: loadingSlowly, settled: settledStatus,
-                                thumbnailWidth: $thumbnailWidth, open: { browse($0) }
-                            )
-                        }
-                    }
-                    .focusable()
-                    .focusEffectDisabled()
-                    .focused($keyboardFocus)
-                    .onAppear { keyboardFocus = true }
-                    .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .return, .space]) {
-                        handleGridKey($0, columnCount: columnCount)
-                    }
-                    // The Delete key arrives as the system's delete command, not as a key press.
-                    .onDeleteCommand { requestTrash(browser.photos.filter(browser.selected.contains)) }
-                    // Edit > Copy and ⌘C while the grid has the keyboard.
-                    .onCommand(#selector(NSText.copy(_:))) { PhotoPasteboard.write(browser.photos.filter(browser.selected.contains)) }
                 }
             }
         }
@@ -733,7 +742,8 @@ struct BrowserWindow: View {
     }
 
     private func handleGridKey(_ press: KeyPress, columnCount: Int) -> KeyPress.Result {
-        guard press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+        // The grid keeps the keyboard focus under the viewer, which handles its own keys.
+        guard browser.session == nil, press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
         let modifiers: NSEvent.ModifierFlags = press.modifiers.contains(.shift) ? .shift : []
         switch press.key {
         case .leftArrow: browser.moveSelection(-1, modifiers: modifiers)
@@ -1037,6 +1047,11 @@ private struct PhotoSummaryText: View {
             .lineLimit(1)
             .accessibilityLabel(summary?.request == request ? summary?.text ?? "" : "")
             .task(id: request) {
+                // The size and the kind are inside the file. A photo that is kept online is not downloaded to show them.
+                if isPlaceholder(photo) {
+                    summary = (request, "In iCloud, not downloaded")
+                    return
+                }
                 let metadata = await PhotoMetadata.read(photo)
                 guard !Task.isCancelled else { return }
                 summary = (request, metadata?.summary ?? "")
